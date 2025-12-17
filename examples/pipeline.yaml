@@ -1,0 +1,23 @@
+version: 1
+seed: 123
+
+io:
+  input: "./in"
+  output: "./out"
+  recurse: true
+  include: ["*.png", "*.jpg", "*.jpeg", "*.mp4", "*.webm"]
+  preserve_structure: true
+
+pipeline:
+  - op: noise
+    kind: gauss
+    strength: 12
+
+  - op: blur
+    kind: gauss
+    sigma: 1.2
+
+  - op: h264
+    crf: 38
+    preset: veryfast
+    gop: 240

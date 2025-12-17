@@ -1,0 +1,30 @@
+# Rust build artifacts
+/target/
+
+# Plugin cache
+/plugins/.cache/
+
+# Input/output files (keep directory structure, ignore contents)
+/input/*
+!/input/.gitignore
+/output/*
+!/output/.gitignore
+
+/pipelines/*
+!/pipelines/.gitignore
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# AI
+/.claude
+/.qodo
+
