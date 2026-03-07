@@ -1,0 +1,27 @@
+# Motoko ML Restoration Pipeline Example
+#
+# Uses ML-based reverse plugins for maximum quality restoration.
+# Requires Python + ONNX models (see plugins/ml/setup.py)
+#
+# Falls back to FFmpeg-based processing when models are unavailable.
+#
+# Usage:
+#   motoko run examples/ml_restore_pipeline.yaml
+
+version: 1
+seed: 0
+
+io:
+  input: "./input"
+  output: "./output_ml_restored"
+  recurse: true
+  include: ["*.png", "*.jpg", "*.jpeg", "*.mp4"]
+  preserve_structure: true
+
+pipeline:
+  # All-in-one blind restoration
+  # mode=auto tries ML model first, falls back to FFmpeg
+  - op: ml_restore
+    mode: auto
+    stages: denoise,deblock,sharpen
+    strength: 1.0

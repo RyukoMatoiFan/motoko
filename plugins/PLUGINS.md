@@ -215,6 +215,106 @@ Your plugins can use any FFmpeg video filter:
 - `scale=1280:720` - Resize
 - And many more: https://ffmpeg.org/ffmpeg-filters.html
 
+## Reverse Mode Plugins
+
+Motoko ships with **14 reverse mode plugins** that counter corruption effects.
+These are split into two tiers:
+
+### FFmpeg-Based (Zero Dependencies)
+
+These use FFmpeg filters and work immediately with no additional setup:
+
+| Plugin | Counters | Method | Key Params |
+|--------|----------|--------|------------|
+| `rev_denoise` | `noise` | Non-Local Means / hqdn3d | `strength=7`, `mode=nlmeans\|hqdn3d` |
+| `rev_deblur` | `blur` | Unsharp mask + CAS | `strength=1.5`, `mode=unsharp\|cas\|combined` |
+| `rev_upscale` | `scale`, `block` | Lanczos upscale + sharpen | `factor=2`, `w=1920`, `sharpen=0.3` |
+| `rev_deblock` | `h264`, `bitrate` | pp deblock/dering | `strength=weak\|medium\|strong`, `deband=true` |
+| `rev_deband` | `posterize` | FFmpeg deband filter | `range=16`, `blur=true`, `dither=true` |
+| `rev_color` | `hue_shift`, `grade`, `brightness`, `colormix` | Inverse color correction | `hue=-12`, `brightness=0.3`, `auto=true` |
+| `rev_stabilize` | `exposure_flicker` | Deflicker + normalize | `size=5`, `mode=am`, `normalize=true` |
+| `rev_interpolate` | `drop_frames`, `strobe`, `fps` | Motion-compensated interp | `fps=30`, `mode=mci\|blend` |
+
+#### Usage Examples
+
+```bash
+# Undo Gaussian noise
+motoko corrupt noisy.jpg --out clean/ --pipe "rev_denoise:strength=10"
+
+# Undo blur + noise chain
+motoko corrupt damaged.mp4 --out fixed/ --pipe "rev_denoise:s=8 | rev_deblur:s=1.5"
+
+# Undo compression artifacts
+motoko corrupt blocky.mp4 --out clean/ --pipe "rev_deblock:strength=strong:deband=true"
+
+# Undo hue shift (apply inverse)
+motoko corrupt shifted.jpg --out fixed/ --pipe "rev_color:hue=-12"
+
+# Restore dropped frames
+motoko corrupt choppy.mp4 --out smooth/ --pipe "rev_interpolate:fps=30:mode=mci"
+
+# Full reverse pipeline (order matters - undo last effect first!)
+motoko corrupt damaged.mp4 --out fixed/ --pipe "rev_deblock | rev_denoise:s=8 | rev_deblur:s=1.2"
+```
+
+### ML-Based (Neural Networks)
+
+These use ONNX Runtime for state-of-the-art neural network restoration.
+Requires Python 3.8+ and ONNX model files.
+
+**Setup:**
+```bash
+pip install -r plugins/ml/requirements.txt
+python plugins/ml/setup.py --list      # See available models
+python plugins/ml/setup.py --convert   # Model conversion guide
+```
+
+| Plugin | Counters | Model | Key Params |
+|--------|----------|-------|------------|
+| `ml_denoise` | `noise` | NAFNet / SwinIR | `model=nafnet-denoise`, `tile=512` |
+| `ml_upscale` | `scale`, `block` | Real-ESRGAN | `model=realesrgan-x4`, `scale=4` |
+| `ml_deblur` | `blur` | NAFNet | `model=nafnet-deblur`, `tile=512` |
+| `ml_dejpeg` | `h264`, `bitrate`, `posterize` | FBCNN | `model=fbcnn`, `qf=0.5` |
+| `ml_interpolate` | `drop_frames`, `strobe`, `fps` | RIFE v4 | `model=rife-v4`, `factor=2` |
+| `ml_restore` | Any (blind) | SwinIR / FFmpeg fallback | `mode=auto`, `stages=denoise,sharpen` |
+
+#### Usage Examples
+
+```bash
+# Neural denoising (best quality)
+motoko corrupt noisy.jpg --out clean/ --pipe "ml_denoise:model=nafnet-denoise"
+
+# 4x super-resolution with Real-ESRGAN
+motoko corrupt small.jpg --out big/ --pipe "ml_upscale:model=realesrgan-x4"
+
+# Blind restoration (auto-detects and fixes mixed corruption)
+motoko corrupt damaged.jpg --out fixed/ --pipe "ml_restore:mode=auto"
+
+# ML restore with FFmpeg fallback (no models needed)
+motoko corrupt damaged.jpg --out fixed/ --pipe "ml_restore:mode=ffmpeg:stages=denoise,deblock,sharpen"
+```
+
+### Corruption-to-Reverse Mapping
+
+| Corruption Op | FFmpeg Reverse | ML Reverse |
+|---------------|---------------|------------|
+| `noise` | `rev_denoise` | `ml_denoise` |
+| `blur` | `rev_deblur` | `ml_deblur` |
+| `block` | `rev_upscale` | `ml_upscale` |
+| `scale` (down) | `rev_upscale` | `ml_upscale` |
+| `h264` (high CRF) | `rev_deblock` | `ml_dejpeg` |
+| `bitrate` (low) | `rev_deblock` | `ml_dejpeg` |
+| `posterize` | `rev_deband` | `ml_dejpeg` |
+| `hue_shift` | `rev_color` | - |
+| `grade` | `rev_color` | - |
+| `brightness` | `rev_color` | - |
+| `colormix` | `rev_color` | - |
+| `exposure_flicker` | `rev_stabilize` | - |
+| `drop_frames` | `rev_interpolate` | `ml_interpolate` |
+| `strobe` | `rev_interpolate` | `ml_interpolate` |
+| `fps` (low) | `rev_interpolate` | `ml_interpolate` |
+| Mixed/unknown | - | `ml_restore` |
+
 ## Sharing Plugins
 
 Share your plugins with others:

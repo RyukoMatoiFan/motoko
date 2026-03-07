@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 
 /// Media type compatibility for operations
@@ -171,6 +171,12 @@ pub enum Op {
         text: String,
         pos: String,
         opacity: f32,
+        fontsize: Option<String>,
+        fontsize_min: Option<u32>,
+        fontsize_max: Option<u32>,
+        texts: Vec<String>,
+        interval: Option<f32>,
+        visible: Option<f32>,
     }, // A9: watermark
     OverlayImage {
         path: String,
@@ -178,6 +184,8 @@ pub enum Op {
         #[allow(dead_code)]
         opacity: f32,
         scale: f32,
+        interval: Option<f32>,
+        visible: Option<f32>,
     }, // D2: image overlay (props, watermarks)
 
     // Resolution/AR effects (new)
@@ -283,7 +291,9 @@ pub fn print_supported_ops(plugin_names: &[&str]) -> Result<()> {
     println!("    exposure_flicker:amp=0.12:freq=0.8 - Auto-exposure pumping");
     println!("    hue_shift:deg=12                  - White balance/color shift");
     println!("    overlay_text:text=DEMO:pos=bottom:opacity=0.85 - Watermark/subtitle");
+    println!("      pos: top/center/bottom/random/roaming  interval: seconds between jumps (roaming)");
     println!("    overlay_image:path=logo.png:pos=center:opacity=0.9:scale=0.5 - Image overlay");
+    println!("      pos: top/bottom/center/top-left/top-right/bottom-left/bottom-right/random/roaming");
     println!();
 
     println!("  [Resolution/AR Effects]");
@@ -351,11 +361,30 @@ pub fn parse_pipe(s: &str, plugin_names: &[&str]) -> Result<Vec<Op>> {
 }
 
 fn parse_single_op(token: &str, plugin_names: &[&str]) -> Result<Op> {
-    let parts: Vec<&str> = token
+    let raw_parts: Vec<&str> = token
         .split(':')
         .map(|x| x.trim())
         .filter(|x| !x.is_empty())
         .collect();
+    // Rejoin Windows drive-letter paths (e.g. "texts_file=G" + "/path" -> "texts_file=G:/path")
+    let mut parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < raw_parts.len() {
+        if i + 1 < raw_parts.len() {
+            if let Some((_, v)) = raw_parts[i].split_once('=') {
+                if v.len() == 1
+                    && v.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+                    && raw_parts[i + 1].starts_with('/')
+                {
+                    parts.push(format!("{}:{}", raw_parts[i], raw_parts[i + 1]));
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        parts.push(raw_parts[i].to_string());
+        i += 1;
+    }
     let name = parts
         .get(0)
         .ok_or_else(|| anyhow::anyhow!("empty op"))?
@@ -421,14 +450,28 @@ fn parse_single_op(token: &str, plugin_names: &[&str]) -> Result<Op> {
         "hue_shift" => Ok(Op::HueShift {
             degrees: kv.get("deg").and_then(|v| v.parse().ok()).unwrap_or(12.0),
         }),
-        "overlay_text" => Ok(Op::OverlayText {
-            text: kv.get("text").cloned().unwrap_or_else(|| "SAMPLE".into()),
-            pos: kv.get("pos").cloned().unwrap_or_else(|| "bottom".into()),
-            opacity: kv
-                .get("opacity")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0.8),
-        }),
+        "overlay_text" => {
+            // Load text pool from file if texts_file is specified
+            let texts = if let Some(path) = kv.get("texts_file") {
+                load_texts_file(path)?
+            } else {
+                vec![]
+            };
+            Ok(Op::OverlayText {
+                text: kv.get("text").cloned().unwrap_or_else(|| "SAMPLE".into()),
+                pos: kv.get("pos").cloned().unwrap_or_else(|| "bottom".into()),
+                opacity: kv
+                    .get("opacity")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.8),
+                fontsize: kv.get("fontsize").cloned(),
+                fontsize_min: kv.get("fontsize_min").and_then(|v| v.parse().ok()),
+                fontsize_max: kv.get("fontsize_max").and_then(|v| v.parse().ok()),
+                texts,
+                interval: kv.get("interval").and_then(|v| v.parse().ok()),
+                visible: kv.get("visible").and_then(|v| v.parse().ok()),
+            })
+        }
         "overlay_image" => Ok(Op::OverlayImage {
             path: kv
                 .get("path")
@@ -440,6 +483,8 @@ fn parse_single_op(token: &str, plugin_names: &[&str]) -> Result<Op> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0.9),
             scale: kv.get("scale").and_then(|v| v.parse().ok()).unwrap_or(1.0),
+            interval: kv.get("interval").and_then(|v| v.parse().ok()),
+            visible: kv.get("visible").and_then(|v| v.parse().ok()),
         }),
 
         // Resolution/AR effects
@@ -553,4 +598,19 @@ fn parse_single_op(token: &str, plugin_names: &[&str]) -> Result<Op> {
             }
         }
     }
+}
+
+/// Load watermark texts from a file (one per line, blank lines and # comments skipped)
+fn load_texts_file(path: &str) -> Result<Vec<String>> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("reading texts_file '{}'", path))?;
+    let texts: Vec<String> = content
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if texts.is_empty() {
+        bail!("texts_file '{}' contains no entries", path);
+    }
+    Ok(texts)
 }

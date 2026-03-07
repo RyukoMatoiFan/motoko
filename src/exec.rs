@@ -308,18 +308,42 @@ fn yaml_ops_to_internal(items: &[pipeline::OpConfig]) -> Result<Vec<ops::Op>> {
                 let text = get_str(params, "text").unwrap_or("SAMPLE".into());
                 let pos = get_str(params, "pos").unwrap_or("bottom".into());
                 let opacity = get_f32(params, "opacity").unwrap_or(0.85);
-                out.push(ops::Op::OverlayText { text, pos, opacity });
+                let fontsize = get_str(params, "fontsize");
+                let fontsize_min = get_u32(params, "fontsize_min");
+                let fontsize_max = get_u32(params, "fontsize_max");
+                let interval = get_f32(params, "interval");
+                let visible = get_f32(params, "visible");
+                // Load texts from inline array or file
+                let mut texts: Vec<String> = params.get("texts")
+                    .and_then(|v| v.as_sequence())
+                    .map(|seq| seq.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                if texts.is_empty() {
+                    if let Some(path) = get_str(params, "texts_file") {
+                        let content = std::fs::read_to_string(&path)
+                            .with_context(|| format!("reading texts_file '{}'", path))?;
+                        texts = content.lines()
+                            .map(|l| l.trim().to_string())
+                            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                            .collect();
+                    }
+                }
+                out.push(ops::Op::OverlayText { text, pos, opacity, fontsize, fontsize_min, fontsize_max, texts, interval, visible });
             }
             "overlay_image" => {
                 let path = get_str(params, "path").unwrap_or("overlay.png".into());
                 let pos = get_str(params, "pos").unwrap_or("center".into());
                 let opacity = get_f32(params, "opacity").unwrap_or(0.9);
                 let scale = get_f32(params, "scale").unwrap_or(1.0);
+                let interval = get_f32(params, "interval");
+                let visible = get_f32(params, "visible");
                 out.push(ops::Op::OverlayImage {
                     path,
                     pos,
                     opacity,
                     scale,
+                    interval,
+                    visible,
                 });
             }
             // Resolution/AR effects
@@ -602,23 +626,75 @@ fn process_one_with_format(
             ops::Op::HueShift { degrees } => {
                 vf_parts.push(format!("hue=h={}", degrees));
             }
-            ops::Op::OverlayText { text, pos, opacity } => {
+            ops::Op::OverlayText { text, pos, opacity, fontsize, fontsize_min, fontsize_max, texts, interval, visible } => {
+                // Resolve text: "random" picks from texts pool (external file or default)
+                let resolved_text = if text == "random" {
+                    let default_texts = ["SAMPLE", "PREVIEW", "DRAFT", "DEMO", "WATERMARK"];
+                    if texts.is_empty() {
+                        let idx = (seed as usize) % default_texts.len();
+                        default_texts[idx].to_string()
+                    } else {
+                        let idx = (seed as usize) % texts.len();
+                        texts[idx].clone()
+                    }
+                } else {
+                    text.clone()
+                };
+
+                // Resolve fontsize: "random" picks from min..max range
+                let fs_min = fontsize_min.unwrap_or(32);
+                let fs_max = fontsize_max.unwrap_or(72);
+                let fs_range = if fs_max > fs_min { fs_max - fs_min + 1 } else { 1 };
+                let resolved_fontsize = match fontsize.as_deref() {
+                    Some("random") => fs_min + (seed % fs_range as u64) as u32,
+                    Some(s) => s.parse::<u32>().unwrap_or(48),
+                    None => 48,
+                };
+
                 // drawtext filter
-                let y_pos = match pos.as_str() {
-                    "top" => "10",
-                    "center" => "(h-text_h)/2",
-                    "bottom" | _ => "h-text_h-10",
+                let (x_expr, y_pos) = if pos == "roaming" {
+                    // Time-based pseudo-random position: jumps every `interval` seconds
+                    let ivl = interval.unwrap_or(2.0);
+                    let seed_x = (seed % 10000) as f64 + 1.0;
+                    let seed_y = ((seed / 10000) % 10000) as f64 + 1.0;
+                    (
+                        format!("(w-text_w)*(0.05+0.7*abs(sin((floor(t/{})+1)*{})))", ivl, seed_x),
+                        format!("(h-text_h)*(0.05+0.7*abs(sin((floor(t/{})+1)*{})))", ivl, seed_y),
+                    )
+                } else if pos == "random" {
+                    // Fixed random position per file (deterministic from seed)
+                    let x_frac = (seed % 1000) as f64 / 1000.0 * 0.7 + 0.05;
+                    let y_frac = ((seed / 1000) % 1000) as f64 / 1000.0 * 0.7 + 0.05;
+                    (
+                        format!("(w-text_w)*{:.3}", x_frac),
+                        format!("(h-text_h)*{:.3}", y_frac),
+                    )
+                } else {
+                    let y = match pos.as_str() {
+                        "top" => "10",
+                        "center" => "(h-text_h)/2",
+                        "bottom" | _ => "h-text_h-10",
+                    };
+                    ("(w-text_w)/2".to_string(), y.to_string())
                 };
                 // Escape special chars in text
-                let escaped_text = text.replace("'", "\\'").replace(":", "\\:");
+                let escaped_text = resolved_text.replace("'", "\\'").replace(":", "\\:");
                 // Use fontfile on Windows to avoid Fontconfig issues
                 #[cfg(windows)]
                 let font_spec = "fontfile='C\\:/Windows/Fonts/arial.ttf'";
                 #[cfg(not(windows))]
                 let font_spec = "font='sans'";
+                // Build enable expression for appear/disappear effect
+                let enable_expr = if let Some(vis) = visible {
+                    let seed_t = ((seed / 100) % 10000) as f64 + 1.0;
+                    let threshold = 1.0 - 2.0 * vis;
+                    format!(":enable='gt(sin(t*{}),{:.2})'", seed_t, threshold)
+                } else {
+                    String::new()
+                };
                 vf_parts.push(format!(
-                    "drawtext={}:text='{}':x=(w-text_w)/2:y={}:fontsize=48:fontcolor=white@{}:borderw=2:bordercolor=black",
-                    font_spec, escaped_text, y_pos, opacity
+                    "drawtext={}:text='{}':x={}:y={}:fontsize={}:fontcolor=white@{}:borderw=2:bordercolor=black{}",
+                    font_spec, escaped_text, x_expr, y_pos, resolved_fontsize, opacity, enable_expr
                 ));
             }
             ops::Op::OverlayImage {
@@ -626,6 +702,8 @@ fn process_one_with_format(
                 pos,
                 opacity: _,
                 scale,
+                interval,
+                visible,
             } => {
                 // Use movie source filter for image overlay
                 // Escape path for filter syntax
@@ -635,30 +713,57 @@ fn process_one_with_format(
                     .replace("'", "\\'");
 
                 // Calculate position based on pos parameter
-                let (x_expr, y_expr) = match pos.as_str() {
-                    "top" => ("(W-w)/2", "10"),
-                    "bottom" => ("(W-w)/2", "H-h-10"),
-                    "top-left" => ("10", "10"),
-                    "top-right" => ("W-w-10", "10"),
-                    "bottom-left" => ("10", "H-h-10"),
-                    "bottom-right" => ("W-w-10", "H-h-10"),
-                    "center" | _ => ("(W-w)/2", "(H-h)/2"),
+                let (x_expr, y_expr) = if pos == "roaming" {
+                    let ivl = interval.unwrap_or(2.0);
+                    let seed_x = (seed % 10000) as f64 + 1.0;
+                    let seed_y = ((seed / 10000) % 10000) as f64 + 1.0;
+                    (
+                        format!("(W-w)*(0.05+0.7*abs(sin((floor(t/{})+1)*{})))", ivl, seed_x),
+                        format!("(H-h)*(0.05+0.7*abs(sin((floor(t/{})+1)*{})))", ivl, seed_y),
+                    )
+                } else if pos == "random" {
+                    let x_frac = (seed % 1000) as f64 / 1000.0 * 0.7 + 0.05;
+                    let y_frac = ((seed / 1000) % 1000) as f64 / 1000.0 * 0.7 + 0.05;
+                    (
+                        format!("(W-w)*{:.3}", x_frac),
+                        format!("(H-h)*{:.3}", y_frac),
+                    )
+                } else {
+                    let (x, y) = match pos.as_str() {
+                        "top" => ("(W-w)/2", "10"),
+                        "bottom" => ("(W-w)/2", "H-h-10"),
+                        "top-left" => ("10", "10"),
+                        "top-right" => ("W-w-10", "10"),
+                        "bottom-left" => ("10", "H-h-10"),
+                        "bottom-right" => ("W-w-10", "H-h-10"),
+                        "center" | _ => ("(W-w)/2", "(H-h)/2"),
+                    };
+                    (x.to_string(), y.to_string())
+                };
+                let x_expr = x_expr.as_str();
+                let y_expr = y_expr.as_str();
+
+                // Build enable expression for appear/disappear
+                let enable_part = if let Some(vis) = visible {
+                    let seed_t = ((seed / 100) % 10000) as f64 + 1.0;
+                    let threshold = 1.0 - 2.0 * vis;
+                    format!(":enable='gt(sin(t*{}),{:.2})'", seed_t, threshold)
+                } else {
+                    String::new()
                 };
 
-                // Build overlay filter with scale and opacity
+                // Build overlay filter with scale and optional enable
                 if *scale != 1.0 {
                     vf_parts.push(format!(
-                        "movie='{}',scale=iw*{}:ih*{}[overlay];[in][overlay]overlay={}:{}:format=auto,format=yuv420p",
-                        escaped_path, scale, scale, x_expr, y_expr
+                        "movie='{}',scale=iw*{}:ih*{}[overlay];[in][overlay]overlay={}:{}:format=auto{},format=yuv420p",
+                        escaped_path, scale, scale, x_expr, y_expr, enable_part
                     ));
                 } else {
                     vf_parts.push(format!(
-                        "movie='{}'[overlay];[in][overlay]overlay={}:{}:format=auto,format=yuv420p",
-                        escaped_path, x_expr, y_expr
+                        "movie='{}'[overlay];[in][overlay]overlay={}:{}:format=auto{},format=yuv420p",
+                        escaped_path, x_expr, y_expr, enable_part
                     ));
                 }
-                // Note: FFmpeg movie filter doesn't directly support alpha/opacity
-                // For full opacity control, would need colorchannelmixer or blend filter
             }
 
             // Resolution/AR effects

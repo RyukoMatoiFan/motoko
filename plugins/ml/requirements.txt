@@ -1,0 +1,14 @@
+# Motoko ML Reverse Plugins - Python Dependencies
+#
+# Install: pip install -r plugins/ml/requirements.txt
+#
+# GPU acceleration (optional, pick ONE):
+#   pip install onnxruntime-gpu    # NVIDIA CUDA
+#   pip install onnxruntime-directml  # Windows DirectX (AMD/Intel/NVIDIA)
+
+onnxruntime>=1.16.0
+numpy>=1.24.0
+opencv-python>=4.8.0
+Pillow>=10.0.0
+requests>=2.31.0
+tqdm>=4.65.0

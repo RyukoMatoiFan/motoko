@@ -212,24 +212,38 @@ fn run_custom_pipeline(theme: &ColorfulTheme) -> Result<()> {
         .map(|s| s.to_string())
         .collect();
 
-    // Step 1: Select input
-    let input_path = select_input(&theme)?;
+    // Step 1: Select input (loop until valid)
+    let (input_path, files) = loop {
+        let input_path = select_input(&theme)?;
 
-    // Collect files to show count
-    let files = io::collect_inputs(&[input_path.clone()], true, &io::default_include())?;
-    if files.is_empty() {
+        let files = io::collect_inputs(&[input_path.clone()], true, &io::default_include())?;
+        if files.is_empty() {
+            println!(
+                "{}",
+                style("  No supported media files found in the selected path.").red()
+            );
+            println!("  Supported formats: png, jpg, jpeg, webp, mp4, mov, mkv, webm");
+            println!();
+
+            let retry = Confirm::with_theme(theme)
+                .with_prompt("Select a different path?")
+                .default(true)
+                .interact()?;
+
+            if !retry {
+                return Ok(());
+            }
+            println!();
+            continue;
+        }
+
         println!(
-            "{}",
-            style("  No supported media files found in the selected path.").red()
+            "  {} Found {} media file(s)",
+            style("✓").green(),
+            files.len()
         );
-        println!("  Supported formats: png, jpg, jpeg, webp, mp4, mov, mkv, webm");
-        return Ok(());
-    }
-    println!(
-        "  {} Found {} media file(s)",
-        style("✓").green(),
-        files.len()
-    );
+        break (input_path, files);
+    };
     println!();
 
     // Step 2: Select output directory
