@@ -27,4 +27,7 @@ Thumbs.db
 # AI
 /.claude
 /.qodo
-
+/.private/
+/.pytest_cache/
+__pycache__/
+/plugins/ml/models/

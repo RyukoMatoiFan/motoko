@@ -1,18 +1,6 @@
 #!/usr/bin/env python3
 """
-Motoko ML Reverse Plugins - Model Setup & Download
-
-Downloads pre-trained ONNX models for the ML reverse plugins.
-Models are saved to plugins/ml/models/
-
-Usage:
-    python plugins/ml/setup.py                 # Download all models
-    python plugins/ml/setup.py --task denoise   # Download only denoising models
-    python plugins/ml/setup.py --list           # List available models
-    python plugins/ml/setup.py --convert        # Convert PyTorch models to ONNX
-
-Note: Most research models are distributed as PyTorch checkpoints.
-      This script can convert them to ONNX format for runtime inference.
+List local ONNX models, filter with --task or display the --convert guide.
 """
 
 import os
@@ -21,7 +9,6 @@ import argparse
 from pathlib import Path
 
 MODELS_DIR = Path(__file__).parent / "models"
-MODELS_DIR.mkdir(exist_ok=True)
 
 # Models that have direct ONNX downloads or can be auto-converted
 MODELS = {
@@ -84,13 +71,15 @@ MODELS = {
 }
 
 
-def list_models():
+def list_models(task=None):
     """List all available models and their status."""
     print("Available ML models for Motoko reverse plugins:\n")
     print(f"{'Name':<20} {'Task':<12} {'Status':<12} Description")
     print("-" * 80)
 
     for name, info in sorted(MODELS.items(), key=lambda x: x[1]["task"]):
+        if task and info["task"] != task:
+            continue
         onnx_path = MODELS_DIR / info["onnx_file"]
         status = "READY" if onnx_path.exists() else "NOT FOUND"
         print(f"{name:<20} {info['task']:<12} {status:<12} {info['desc']}")
@@ -262,16 +251,16 @@ def main():
     parser = argparse.ArgumentParser(description="Motoko ML model setup")
     parser.add_argument("--list", action="store_true", help="List available models")
     parser.add_argument("--convert", action="store_true", help="Show conversion guide")
-    parser.add_argument("--task", type=str, help="Filter by task (denoise/upscale/deblur/dejpeg/interpolate/restore)")
+    parser.add_argument("--task", choices=sorted({m["task"] for m in MODELS.values()}), help="Filter by task (denoise/upscale/deblur/dejpeg/interpolate/restore)")
 
     args = parser.parse_args()
 
     if args.list:
-        list_models()
+        list_models(args.task)
     elif args.convert:
         generate_conversion_guide()
     else:
-        list_models()
+        list_models(args.task)
         print()
         print("Run with --convert for detailed model conversion instructions.")
 

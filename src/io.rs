@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
-use chrono::Local;
-use globset::{Glob, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSetBuilder};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 pub fn default_include() -> Vec<String> {
     vec![
-        "*.png", "*.jpg", "*.jpeg", "*.webp", "*.mp4", "*.mov", "*.mkv", "*.webm",
+        "*.png", "*.jpg", "*.jpeg", "*.webp", "*.mp4", "*.mov", "*.mkv", "*.webm", "*.avi",
+        "*.m4v", "*.ts", "*.flv", "*.wmv",
     ]
     .into_iter()
     .map(|s| s.to_string())
@@ -26,7 +26,12 @@ pub fn collect_inputs(
 
     let mut b = GlobSetBuilder::new();
     for p in patterns {
-        b.add(Glob::new(&p).with_context(|| format!("bad glob: {}", p))?);
+        b.add(
+            GlobBuilder::new(&p)
+                .case_insensitive(true)
+                .build()
+                .with_context(|| format!("bad glob: {}", p))?,
+        );
     }
     let set = b.build()?;
 
@@ -66,12 +71,7 @@ pub fn make_output_path(
     preserve_structure: bool,
 ) -> PathBuf {
     let ext = input.extension().and_then(|x| x.to_str()).unwrap_or("bin");
-    let stem = input
-        .file_stem()
-        .and_then(|x| x.to_str())
-        .unwrap_or("output");
-
-    let base_path = if preserve_structure {
+    if preserve_structure {
         let mut found = None;
         for base in base_inputs {
             // If base is a directory and input is under it, preserve relative structure
@@ -91,18 +91,28 @@ pub fn make_output_path(
         // Default: just use the input filename in the output directory
         let name = input.file_name().unwrap_or_default();
         out_dir.join(name)
-    };
-
-    // If file already exists, add timestamp to prevent overwriting
-    if base_path.exists() {
-        let timestamp = Local::now().format("%Y%m%d_%H%M%S");
-        let new_stem = format!("{}_{}", stem, timestamp);
-        if let Some(parent) = base_path.parent() {
-            parent.join(format!("{}.{}", new_stem, ext))
-        } else {
-            PathBuf::from(format!("{}.{}", new_stem, ext))
-        }
-    } else {
-        base_path
     }
+}
+
+#[test]
+fn glob_and_existing_output() {
+    let d = tempfile::tempdir().unwrap();
+    let base = d.path().join("in");
+    let nested = base.join("sub");
+    std::fs::create_dir_all(&nested).unwrap();
+    for name in ["x.JPG", "a.MP4", "skip.txt"] {
+        std::fs::write(nested.join(name), []).unwrap();
+    }
+    let roots = [base];
+    let files = collect_inputs(&roots, true, &[]).unwrap();
+    assert_eq!(files.len(), 2);
+    let out = d.path().join("out");
+    std::fs::create_dir_all(out.join("sub")).unwrap();
+    let dest = out.join("sub/a.MP4");
+    std::fs::write(&dest, []).unwrap();
+    assert_eq!(make_output_path(&files[0], &roots, &out, true), dest);
+    assert_eq!(
+        make_output_path(&files[0], &roots, &out, false),
+        out.join("a.MP4")
+    );
 }

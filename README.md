@@ -2,7 +2,7 @@
 
 CLI image/video corruptor and restorer with FFmpeg backend and optional ONNX-based ML inference plugins.
 
-Motoko can **corrupt** media with 40+ degradation effects and **reverse** corruption using 14 restoration plugins (8 FFmpeg-based, 6 ML-based).
+Motoko can **corrupt** media with FFmpeg effects and **reverse** corruption using eight built-in restoration filters and six optional ML plugins.
 
 ## Requirements
 
@@ -35,7 +35,8 @@ motoko corrupt noisy.jpg --out ./clean --pipe "rev_denoise:strength=10 | rev_deb
 motoko corrupt damaged.jpg --out ./restored --pipe "ml_restore:mode=auto"
 
 # Run YAML pipeline
-motoko run pipelines/01_compression_heavy.yaml
+motoko run examples/reverse_pipeline.yaml
+motoko validate examples/ml_restore_pipeline.yaml
 
 # Probe media info
 motoko probe video.mp4
@@ -49,9 +50,14 @@ motoko probe video.mp4
 - `--format <fmt>` — Output format (mp4, gif, webm, png, jpg)
 - `--seed <n>` — Random seed
 - `--workers <n>` — Parallel workers (0 = auto)
-- `--dry-run` — Preview without executing
+- `--dry-run` — Preview without creating outputs, a manifest or a plugin cache
+- `--no-manifest` disables the run log
+- `--no-preserve-structure` flattens the output directory
+- `--overwrite` replaces existing outputs. By default existing files are skipped.
 
-## Corruption Ops (40+)
+`freeze` holds frames periodically. `scramble` rotates vertical strips. Effects that change playback duration mute audio.
+
+## Corruption Ops
 
 | Category | Ops |
 |----------|-----|
@@ -64,7 +70,11 @@ motoko probe video.mp4
 
 ## Reverse Mode Plugins
 
-Motoko ships with restoration plugins that counter every corruption effect.
+The eight `rev_*` filters run directly through FFmpeg. Adjacent built-ins share a filter graph. External plugins run in order between graphs, using temporary files.
+
+```sh
+motoko corrupt input.mp4 --out restored --pipe "noise:strength=10 | rev_denoise | ml_upscale:scale=2 | rev_deblur"
+```
 
 ### FFmpeg-Based (no extra dependencies)
 
@@ -109,7 +119,7 @@ The ML plugins are **inference-only wrappers** — they load pre-trained ONNX mo
 
 ## Pipelines
 
-YAML configs for batch processing. Examples in `examples/`:
+Version 1 accepts flat keys and nested `params:` mappings. Both `validate` and `run` recognize discovered plugin names. Examples in `examples/`:
 
 ```yaml
 # examples/reverse_pipeline.yaml
@@ -134,7 +144,18 @@ pipeline:
 
 ## Plugins
 
-Custom effects in `plugins/*.rs` — auto-compiled at runtime. See [PLUGINS.md](plugins/PLUGINS.md).
+Motoko looks in `./plugins` first, then searches from the executable directory up through its parents. Only selected external Rust plugins require Cargo at runtime. To override a built-in restoration filter with a matching Rust source, pass `--prefer-plugins` to `corrupt` or `run`. See [PLUGINS.md](plugins/PLUGINS.md).
+
+## Offline tests
+
+With Cargo dependencies cached and Python dependencies plus pytest installed, run
+
+```sh
+cargo test --offline
+python -m pytest -q plugins/ml/tests
+```
+
+Tests use simulated ONNX sessions and synthetic media. Install FFmpeg and ffprobe on PATH to include the media checks.
 
 ## License
 

@@ -17,11 +17,10 @@ import os
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-import numpy as np
 from inference import (
-    load_model, resolve_model_path, read_image, write_image,
-    img_to_tensor, tensor_to_img, process_tiled, process_video,
-    is_video, pad_to_multiple, parse_params, MODEL_REGISTRY,
+    load_model, resolve_model_path, process_image, read_image,
+    process_tiled, process_video,
+    is_video, parse_params, MODEL_REGISTRY, video_options,
 )
 
 
@@ -61,7 +60,7 @@ def multi_stage_restore(input_path, output_path, params):
             filters.append(f"cas={cas_s}")
         elif stage == "deblock":
             # Compression artifact removal
-            filters.append("pp=ha/va/dr")
+            filters.append("deblock=filter=strong:block=8")
         elif stage == "deband":
             filters.append("deband=1thr=0.02:2thr=0.02:3thr=0.02:blur=true")
         elif stage == "upscale":
@@ -72,6 +71,8 @@ def multi_stage_restore(input_path, output_path, params):
     if not filters:
         filters = ["nlmeans=s=7:p=7:r=15", "unsharp=5:5:0.8", "cas=0.4"]
 
+    if is_video(output_path):
+        filters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
     vf = ",".join(filters)
 
     cmd = [
@@ -80,18 +81,21 @@ def multi_stage_restore(input_path, output_path, params):
         "-vf", vf,
     ]
 
-    ext = os.path.splitext(input_path)[1].lower()
-    if ext in (".mp4", ".mov", ".mkv", ".webm", ".avi"):
-        cmd.extend(["-c:v", "libx264", "-crf", "18", "-preset", "slow", "-c:a", "copy"])
+    if is_video(output_path):
+        cmd.extend(video_options(output_path, input_path))
     else:
         cmd.extend(["-frames:v", "1"])
 
     cmd.extend(["-y", output_path])
 
-    result = subprocess.run(cmd, capture_output=True)
+    result = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL)
     if result.returncode != 0:
         print(f"FFmpeg error: {result.stderr.decode()}", file=sys.stderr)
         sys.exit(2)
+
+    # FFmpeg restoration filters can discard the source alpha plane.
+    if not is_video(input_path) and str(output_path).lower().endswith(".png"):
+        process_image(input_path, output_path, lambda _: read_image(output_path)[:, :, :3])
 
 
 def main():
@@ -128,18 +132,8 @@ def main():
 
     session = load_model(str(model_path))
 
-    if is_video(input_path):
-        process_video(
-            input_path, output_path,
-            restore_frame,
-            session=session, tile_size=tile_size, scale=scale,
-        )
-    else:
-        img = read_image(input_path)
-        padded, orig_h, orig_w = pad_to_multiple(img, 16)
-        result = process_tiled(padded, session, tile_size=tile_size, overlap=32, scale=scale)
-        result = result[:orig_h * scale, :orig_w * scale]
-        write_image(output_path, result)
+    process = process_video if is_video(input_path) else process_image
+    process(input_path, output_path, restore_frame, session=session, tile_size=tile_size, scale=scale)
 
     print(f"  [ML] Restored: {output_path}", file=sys.stderr)
 

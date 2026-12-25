@@ -4,7 +4,7 @@
 //
 // Usage: motoko corrupt input.jpg --out output/ --pipe "invert"
 //
-// Copy this file to ~/.motoko/plugins/invert.rs and Motoko will automatically compile and load it.
+// Copy this file to ./plugins/invert.rs and Motoko will automatically compile and load it.
 
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -43,7 +43,7 @@ pub extern "C" fn motoko_plugin_process(
     // You could parse key=value pairs from _params here
 
     // Execute FFmpeg to invert colors
-    let result = Command::new("ffmpeg")
+    let result = Command::new("ffmpeg").stdin(std::process::Stdio::null())
         .arg("-hide_banner")
         .arg("-loglevel")
         .arg("error")

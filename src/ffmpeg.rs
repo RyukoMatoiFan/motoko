@@ -1,4 +1,4 @@
-use anyhow::{Result, bail, Context};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Command;
@@ -36,8 +36,11 @@ pub struct ProbeStream {
 
 pub fn ffprobe(path: &Path) -> Result<Probe> {
     let out = Command::new("ffprobe")
-        .arg("-v").arg("error")
-        .arg("-print_format").arg("json")
+        .stdin(std::process::Stdio::null())
+        .arg("-v")
+        .arg("error")
+        .arg("-print_format")
+        .arg("json")
         .arg("-show_format")
         .arg("-show_streams")
         .arg(path)

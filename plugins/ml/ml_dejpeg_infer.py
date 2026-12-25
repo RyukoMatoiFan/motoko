@@ -14,11 +14,10 @@ import os
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-import numpy as np
 from inference import (
-    load_model, resolve_model_path, read_image, write_image,
-    img_to_tensor, tensor_to_img, process_tiled, process_video,
-    is_video, pad_to_multiple, parse_params,
+    load_model, resolve_model_path, process_image,
+    process_tiled, process_video,
+    is_video, parse_params, scalar_input,
 )
 
 
@@ -28,21 +27,12 @@ def dejpeg_frame(frame, session=None, tile_size=512, quality_factor=None):
     If quality_factor is provided (0-1, where 0=worst quality, 1=best),
     it guides the FBCNN model on expected compression level.
     """
-    input_name = session.get_inputs()[0].name
-    input_names = [inp.name for inp in session.get_inputs()]
-
-    # Check if model accepts quality factor as second input (FBCNN)
-    if len(input_names) >= 2 and quality_factor is not None:
-        # FBCNN-style: pass quality factor
-        padded, orig_h, orig_w = pad_to_multiple(frame, 8)
-        tensor = img_to_tensor(padded)
-        qf = np.array([[quality_factor]], dtype=np.float32)
-        result = session.run(None, {input_names[0]: tensor, input_names[1]: qf})[0]
-        result = tensor_to_img(result)
-        return result[:orig_h, :orig_w]
-    else:
-        # Standard single-input model
-        return process_tiled(frame, session, tile_size=tile_size, overlap=32, scale=1)
+    inputs = session.get_inputs()
+    extra = ()
+    if len(inputs) == 2:
+        qf = 0.5 if quality_factor is None else quality_factor
+        extra = (scalar_input(inputs[1], qf),)
+    return process_tiled(frame, session, tile_size=tile_size, multiple=8, extra_inputs=extra)
 
 
 def main():
@@ -62,17 +52,8 @@ def main():
     model_path = resolve_model_path(model_name)
     session = load_model(str(model_path))
 
-    if is_video(input_path):
-        process_video(
-            input_path, output_path,
-            dejpeg_frame,
-            session=session, tile_size=tile_size, quality_factor=quality_factor,
-        )
-    else:
-        img = read_image(input_path)
-        result = dejpeg_frame(img, session=session, tile_size=tile_size,
-                              quality_factor=quality_factor)
-        write_image(output_path, result)
+    process = process_video if is_video(input_path) else process_image
+    process(input_path, output_path, dejpeg_frame, session=session, tile_size=tile_size, quality_factor=quality_factor)
 
     print(f"  [ML] De-JPEG'd: {output_path}", file=sys.stderr)
 

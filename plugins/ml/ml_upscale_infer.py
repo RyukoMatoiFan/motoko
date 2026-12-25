@@ -15,15 +15,15 @@ import os
 sys.path.insert(0, os.path.dirname(__file__))
 
 from inference import (
-    load_model, resolve_model_path, read_image, write_image,
-    img_to_tensor, tensor_to_img, process_tiled, process_video,
-    is_video, pad_to_multiple, parse_params, MODEL_REGISTRY,
+    load_model, resolve_model_path, process_image,
+    process_tiled, process_video,
+    is_video, parse_params, MODEL_REGISTRY,
 )
 
 
 def upscale_frame(frame, session=None, tile_size=256, scale=4):
     """Upscale a single frame."""
-    return process_tiled(frame, session, tile_size=tile_size, overlap=16, scale=scale)
+    return process_tiled(frame, session, tile_size=tile_size, overlap=16, scale=scale, multiple=4)
 
 
 def main():
@@ -35,7 +35,8 @@ def main():
     output_path = sys.argv[2]
     params = parse_params(sys.argv[3] if len(sys.argv) > 3 else "")
 
-    model_name = params.get("model", "realesrgan-x4")
+    default_model = "realesrgan-x2" if params.get("scale") == "2" else "realesrgan-x4"
+    model_name = params.get("model", default_model)
     tile_size = int(params.get("tile", "256"))
 
     # Determine scale from model
@@ -50,18 +51,8 @@ def main():
     model_path = resolve_model_path(model_name)
     session = load_model(str(model_path))
 
-    if is_video(input_path):
-        process_video(
-            input_path, output_path,
-            upscale_frame,
-            session=session, tile_size=tile_size, scale=scale,
-        )
-    else:
-        img = read_image(input_path)
-        padded, orig_h, orig_w = pad_to_multiple(img, 4)
-        result = process_tiled(padded, session, tile_size=tile_size, overlap=16, scale=scale)
-        result = result[:orig_h * scale, :orig_w * scale]
-        write_image(output_path, result)
+    process = process_video if is_video(input_path) else process_image
+    process(input_path, output_path, upscale_frame, session=session, tile_size=tile_size, scale=scale)
 
     print(f"  [ML] Upscaled {scale}x: {output_path}", file=sys.stderr)
 

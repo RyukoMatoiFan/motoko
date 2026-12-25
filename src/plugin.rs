@@ -5,7 +5,6 @@ use std::ffi::CString;
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use walkdir::WalkDir;
 
 /// The function signature that all plugins must export
 type PluginProcessFn = unsafe extern "C" fn(
@@ -43,65 +42,74 @@ impl Plugin {
 pub struct PluginManager {
     plugins: HashMap<String, Plugin>,
     cache_dir: PathBuf,
+    sources: Vec<String>,
     plugins_dir: PathBuf,
 }
 
 impl PluginManager {
     /// Create a new plugin manager
     pub fn new() -> Result<Self> {
-        let plugins_dir = Self::get_plugins_dir()?;
-        let cache_dir = Self::get_cache_dir()?;
-
-        std::fs::create_dir_all(&plugins_dir)?;
-        std::fs::create_dir_all(&cache_dir)?;
-
-        Ok(Self {
-            plugins: HashMap::new(),
-            cache_dir,
-            plugins_dir,
-        })
-    }
-
-    /// Get the plugins directory (./plugins)
-    fn get_plugins_dir() -> Result<PathBuf> {
-        Ok(PathBuf::from("./plugins"))
-    }
-
-    /// Get the cache directory (./plugins/.cache)
-    fn get_cache_dir() -> Result<PathBuf> {
-        Ok(PathBuf::from("./plugins/.cache"))
-    }
-
-    /// Discover and load all plugins
-    pub fn load_all(&mut self) -> Result<()> {
-        println!("Scanning for plugins in: {:?}", self.plugins_dir);
-
-        for entry in WalkDir::new(&self.plugins_dir)
-            .max_depth(1)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-                let name = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .context("Invalid plugin filename")?
-                    .to_string();
-
-                match self.load_plugin(&name, path) {
-                    Ok(_) => println!("  ✓ Loaded plugin: {}", name),
-                    Err(e) => eprintln!("  ✗ Failed to load plugin '{}': {:#}", name, e),
+        let local = std::env::current_dir()?.join("plugins");
+        let plugins_dir = if local.is_dir() {
+            local
+        } else {
+            std::env::current_exe()?
+                .ancestors()
+                .skip(1)
+                .map(|p| p.join("plugins"))
+                .find(|p| p.is_dir())
+                .unwrap_or(local)
+        };
+        let mut sources = Vec::new();
+        if plugins_dir.is_dir() {
+            for entry in std::fs::read_dir(&plugins_dir)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|s| s == "rs") && path.is_file() {
+                    sources.push(
+                        path.file_stem()
+                            .context("missing plugin name")?
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
                 }
             }
         }
+        sources.sort();
+        Ok(Self {
+            plugins: HashMap::new(),
+            cache_dir: plugins_dir.join(".cache"),
+            plugins_dir,
+            sources,
+        })
+    }
 
+    pub fn prepare(&mut self, ops: &mut [crate::ops::Op], prefer: bool, dry: bool) -> Result<()> {
+        use crate::ops::Op;
+        for op in ops {
+            if let Op::Restore { name, params } = op {
+                if prefer {
+                    if let Some(source) = self.sources.iter().find(|s| s.eq_ignore_ascii_case(name))
+                    {
+                        *op = Op::Plugin {
+                            name: source.clone(),
+                            params: params.clone(),
+                        };
+                    }
+                }
+            }
+            if let Op::Plugin { name, .. } = op {
+                if !dry && !self.plugins.contains_key(name) {
+                    self.load_plugin(name, &self.plugins_dir.join(format!("{name}.rs")))?;
+                }
+            }
+        }
         Ok(())
     }
 
     /// Load a single plugin by name and source path
     fn load_plugin(&mut self, name: &str, source_path: &Path) -> Result<()> {
         // Check if we need to recompile
+        std::fs::create_dir_all(&self.cache_dir)?;
         let lib_path = self.get_lib_path(name);
 
         if !lib_path.exists() || Self::needs_recompile(source_path, &lib_path)? {
@@ -133,21 +141,21 @@ impl PluginManager {
 
     /// Get the path to the compiled library for a plugin
     fn get_lib_path(&self, name: &str) -> PathBuf {
-        #[cfg(target_os = "windows")]
-        let ext = "dll";
-        #[cfg(target_os = "macos")]
-        let ext = "dylib";
-        #[cfg(target_os = "linux")]
-        let ext = "so";
-
-        self.cache_dir
-            .join(format!("motoko_plugin_{}.{}", name, ext))
+        self.cache_dir.join(library_name(name))
     }
 
     /// Check if recompilation is needed
     fn needs_recompile(source: &Path, lib: &Path) -> Result<bool> {
         let source_time = std::fs::metadata(source)?.modified()?;
         let lib_time = std::fs::metadata(lib)?.modified()?;
+        let common = source.parent().unwrap().join("common");
+        if common.is_dir() {
+            for entry in std::fs::read_dir(common)? {
+                if entry?.metadata()?.modified()? > lib_time {
+                    return Ok(true);
+                }
+            }
+        }
         Ok(source_time > lib_time)
     }
 
@@ -168,21 +176,20 @@ edition = "2021"
 
 [lib]
 crate-type = ["cdylib"]
+path = {}
 
 [dependencies]
 anyhow = "1"
 "#,
-            name
+            name,
+            serde_json::to_string(&source_path.to_string_lossy())?
         );
         std::fs::write(project_dir.join("Cargo.toml"), cargo_toml)?;
 
-        // Create src directory and copy plugin source
-        let src_dir = project_dir.join("src");
-        std::fs::create_dir(&src_dir)?;
-        std::fs::copy(source_path, src_dir.join("lib.rs"))?;
-
         // Run cargo build
         let output = Command::new("cargo")
+            .stdin(std::process::Stdio::null())
+            .env("CARGO_TARGET_DIR", project_dir.join("target"))
             .arg("build")
             .arg("--release")
             .arg("--quiet")
@@ -218,14 +225,42 @@ anyhow = "1"
         self.plugins.get(name)
     }
 
-    /// List all loaded plugins
     pub fn list_plugins(&self) -> Vec<&str> {
-        self.plugins.keys().map(|s| s.as_str()).collect()
+        crate::restore::NAMES
+            .iter()
+            .copied()
+            .chain(self.sources.iter().map(String::as_str).filter(|s| {
+                !crate::restore::NAMES
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case(s))
+            }))
+            .collect()
     }
+}
 
-    /// Get the plugins directory path for user reference
-    #[allow(dead_code)]
-    pub fn get_plugins_directory(&self) -> &Path {
-        &self.plugins_dir
-    }
+fn library_name(name: &str) -> String {
+    use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+    format!(
+        "{DLL_PREFIX}motoko_plugin_{}{DLL_SUFFIX}",
+        name.replace('-', "_")
+    )
+}
+
+#[test]
+fn library_and_override() {
+    assert_eq!(
+        library_name("my-fx"),
+        format!(
+            "{}motoko_plugin_my_fx{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        )
+    );
+    let mut mgr = PluginManager::new().unwrap();
+    mgr.sources = vec!["rev_denoise".into()];
+    let mut ops = crate::ops::parse_pipe("rev_denoise", &[]).unwrap();
+    mgr.prepare(&mut ops, false, true).unwrap();
+    assert!(matches!(ops[0], crate::ops::Op::Restore { .. }));
+    mgr.prepare(&mut ops, true, true).unwrap();
+    assert!(matches!(ops[0], crate::ops::Op::Plugin { .. }));
 }

@@ -16,9 +16,9 @@ import os
 sys.path.insert(0, os.path.dirname(__file__))
 
 from inference import (
-    load_model, resolve_model_path, read_image, write_image,
-    img_to_tensor, tensor_to_img, process_tiled, process_video,
-    is_video, pad_to_multiple, parse_params,
+    load_model, resolve_model_path, process_image,
+    process_tiled, process_video,
+    is_video, parse_params,
 )
 
 
@@ -42,19 +42,8 @@ def main():
     model_path = resolve_model_path(model_name)
     session = load_model(str(model_path))
 
-    if is_video(input_path):
-        process_video(
-            input_path, output_path,
-            denoise_frame,
-            session=session, tile_size=tile_size,
-        )
-    else:
-        img = read_image(input_path)
-        # Pad to multiple of model's requirements (typically 8 or 16)
-        padded, orig_h, orig_w = pad_to_multiple(img, 16)
-        result = process_tiled(padded, session, tile_size=tile_size, overlap=32, scale=1)
-        result = result[:orig_h, :orig_w]
-        write_image(output_path, result)
+    process = process_video if is_video(input_path) else process_image
+    process(input_path, output_path, denoise_frame, session=session, tile_size=tile_size)
 
     print(f"  [ML] Denoised: {output_path}", file=sys.stderr)
 

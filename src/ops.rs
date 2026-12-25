@@ -18,7 +18,7 @@ pub fn op_media_type(op: &Op) -> OpMediaType {
     match op {
         // Universal ops (work on both images and videos)
         Op::Noise { .. } => OpMediaType::Universal,
-        Op::Blur { .. } => OpMediaType::Universal,
+        Op::Blur { .. } | Op::FirstFrameBlur { .. } => OpMediaType::Universal,
         Op::Block { .. } => OpMediaType::Universal,
         Op::Scale { .. } => OpMediaType::Universal,
         Op::Unsharp { .. } => OpMediaType::Universal,
@@ -33,6 +33,12 @@ pub fn op_media_type(op: &Op) -> OpMediaType {
         Op::Brightness { .. } => OpMediaType::Universal,
         Op::ColorMix { .. } => OpMediaType::Universal,
         Op::PixFmt { .. } => OpMediaType::Universal,
+        Op::Restore { name, .. }
+            if matches!(name.as_str(), "rev_stabilize" | "rev_interpolate") =>
+        {
+            OpMediaType::VideoOnly
+        }
+        Op::Restore { .. } => OpMediaType::Universal,
         Op::Plugin { .. } => OpMediaType::Universal,
 
         // Video-only ops (temporal/codec effects)
@@ -47,7 +53,6 @@ pub fn op_media_type(op: &Op) -> OpMediaType {
         Op::DropFrames { .. } => OpMediaType::VideoOnly,
         Op::DupeFrames { .. } => OpMediaType::VideoOnly,
         Op::Freeze { .. } => OpMediaType::VideoOnly,
-        Op::FirstFrameBlur { .. } => OpMediaType::VideoOnly,
         Op::Slowmo { .. } => OpMediaType::VideoOnly,
         Op::Tpad { .. } => OpMediaType::VideoOnly,
         Op::Scramble { .. } => OpMediaType::VideoOnly,
@@ -78,8 +83,9 @@ pub fn op_incompatibility_reason(op: &Op, is_video: bool) -> Option<String> {
 }
 
 /// Returns the name of an operation
-pub fn op_name(op: &Op) -> &'static str {
+pub fn op_name(op: &Op) -> &str {
     match op {
+        Op::Restore { name, .. } => name,
         Op::Noise { .. } => "noise",
         Op::Blur { .. } => "blur",
         Op::Block { .. } => "block",
@@ -117,6 +123,10 @@ pub fn op_name(op: &Op) -> &'static str {
 
 #[derive(Debug, Clone)]
 pub enum Op {
+    Restore {
+        name: String,
+        params: String,
+    },
     // Basic effects (existing)
     Noise {
         #[allow(dead_code)]
@@ -266,7 +276,7 @@ pub enum Op {
     }, // Color channel mixer for color cast
     Scramble {
         segments: u32,
-    }, // Shuffle video into N segments (requires multi-pass)
+    }, // Rotate vertical strips (requires multi-pass)
 }
 
 pub fn print_supported_ops(plugin_names: &[&str]) -> Result<()> {
@@ -291,9 +301,13 @@ pub fn print_supported_ops(plugin_names: &[&str]) -> Result<()> {
     println!("    exposure_flicker:amp=0.12:freq=0.8 - Auto-exposure pumping");
     println!("    hue_shift:deg=12                  - White balance/color shift");
     println!("    overlay_text:text=DEMO:pos=bottom:opacity=0.85 - Watermark/subtitle");
-    println!("      pos: top/center/bottom/random/roaming  interval: seconds between jumps (roaming)");
+    println!(
+        "      pos: top/center/bottom/random/roaming  interval: seconds between jumps (roaming)"
+    );
     println!("    overlay_image:path=logo.png:pos=center:opacity=0.9:scale=0.5 - Image overlay");
-    println!("      pos: top/bottom/center/top-left/top-right/bottom-left/bottom-right/random/roaming");
+    println!(
+        "      pos: top/bottom/center/top-left/top-right/bottom-left/bottom-right/random/roaming"
+    );
     println!();
 
     println!("  [Resolution/AR Effects]");
@@ -328,11 +342,11 @@ pub fn print_supported_ops(plugin_names: &[&str]) -> Result<()> {
     println!(
         "    colormix:rr=0.6:rg=0.1:rb=0.1:gr=0.1:gg=0.6:gb=0.1:br=0.1:bg=0.1:bb=0.6 - Color cast"
     );
-    println!("    scramble:segments=3               - Shuffle video into N segments");
+    println!("    scramble:segments=3               - Rotate vertical strips");
 
     if !plugin_names.is_empty() {
         println!();
-        println!("  [User Plugins]");
+        println!("  [Restoration and plugins]");
         for name in plugin_names {
             println!("    {}:<params>", name);
         }
@@ -360,95 +374,122 @@ pub fn parse_pipe(s: &str, plugin_names: &[&str]) -> Result<Vec<Op>> {
     Ok(ops)
 }
 
-fn parse_single_op(token: &str, plugin_names: &[&str]) -> Result<Op> {
-    let raw_parts: Vec<&str> = token
-        .split(':')
-        .map(|x| x.trim())
-        .filter(|x| !x.is_empty())
-        .collect();
-    // Rejoin Windows drive-letter paths (e.g. "texts_file=G" + "/path" -> "texts_file=G:/path")
-    let mut parts: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < raw_parts.len() {
-        if i + 1 < raw_parts.len() {
-            if let Some((_, v)) = raw_parts[i].split_once('=') {
-                if v.len() == 1
-                    && v.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
-                    && raw_parts[i + 1].starts_with('/')
-                {
-                    parts.push(format!("{}:{}", raw_parts[i], raw_parts[i + 1]));
-                    i += 2;
-                    continue;
-                }
-            }
-        }
-        parts.push(raw_parts[i].to_string());
-        i += 1;
+// A colon starts a parameter only when followed by a key and '='.
+// This keeps 16:9, timestamps and C:/path intact.
+pub fn parse_params(raw: &str) -> Result<BTreeMap<String, String>> {
+    let mut kv = BTreeMap::new();
+    if raw.is_empty() {
+        return Ok(kv);
     }
-    let name = parts
-        .get(0)
-        .ok_or_else(|| anyhow::anyhow!("empty op"))?
-        .to_lowercase();
-    let mut kv = BTreeMap::<String, String>::new();
-    for p in parts.iter().skip(1) {
-        let Some((k, v)) = p.split_once('=') else {
-            bail!("Bad param '{}', expected k=v", p);
-        };
-        kv.insert(k.trim().to_lowercase(), v.trim().to_string());
+    let mut start = 0;
+    for end in raw
+        .match_indices(':')
+        .filter_map(|(i, _)| {
+            let (key, _) = raw[i + 1..].split_once('=')?;
+            valid_key(key.trim()).then_some(i)
+        })
+        .chain(std::iter::once(raw.len()))
+    {
+        let (k, v) = raw[start..end]
+            .split_once('=')
+            .context("expected key=value")?;
+        anyhow::ensure!(valid_key(k.trim()), "Invalid parameter name: {k}");
+        kv.insert(k.trim().to_lowercase(), v.trim().to_owned());
+        start = end + 1;
     }
+    Ok(kv)
+}
 
+fn valid_key(k: &str) -> bool {
+    !k.is_empty()
+        && k.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+fn parse_single_op(token: &str, plugin_names: &[&str]) -> Result<Op> {
+    let (name, raw) = token.split_once(':').unwrap_or((token, ""));
+    from_params(name.trim(), parse_params(raw)?, plugin_names)
+}
+
+pub fn from_params(name: &str, kv: BTreeMap<String, String>, plugin_names: &[&str]) -> Result<Op> {
+    let name = name.to_lowercase();
+    macro_rules! number {
+        ($key:literal) => {
+            kv.get($key)
+                .map(|v| {
+                    anyhow::ensure!(
+                        v.parse::<f32>().is_ok_and(f32::is_finite),
+                        "Invalid {} for {}: {}",
+                        $key,
+                        name,
+                        v
+                    );
+                    v.parse()
+                        .with_context(|| format!("Invalid {} for {}: {}", $key, name, v))
+                })
+                .transpose()?
+        };
+    }
+    if name == "overlay_text" && kv.get("fontsize").is_some_and(|s| s != "random") {
+        let _: Option<u32> = number!("fontsize");
+    }
+    if matches!(name.as_str(), "crop_ar" | "pad") {
+        if let Some(ar) = kv.get("ar") {
+            let (w, h) = ar.split_once(':').context("Expected width:height")?;
+            anyhow::ensure!(
+                [w, h]
+                    .iter()
+                    .all(|v| v.parse::<f32>().is_ok_and(|n| n.is_finite() && n > 0.0)),
+                "Invalid aspect ratio {ar}"
+            );
+        }
+    }
     match name.as_str() {
         "noise" => Ok(Op::Noise {
             kind: kv.get("kind").cloned().unwrap_or_else(|| "gauss".into()),
-            strength: kv
-                .get("strength")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(12.0),
+            strength: number!("strength").unwrap_or(12.0),
         }),
         "blur" => Ok(Op::Blur {
             kind: kv.get("kind").cloned().unwrap_or_else(|| "gauss".into()),
-            sigma: kv.get("sigma").and_then(|v| v.parse().ok()).unwrap_or(1.2),
+            sigma: number!("sigma").unwrap_or(1.2),
         }),
         "block" => Ok(Op::Block {
-            factor: kv.get("factor").and_then(|v| v.parse().ok()).unwrap_or(8),
+            factor: number!("factor").unwrap_or(8),
         }),
         "fps" => Ok(Op::Fps {
-            fps: kv.get("fps").and_then(|v| v.parse().ok()).unwrap_or(8.0),
+            fps: number!("fps").unwrap_or(8.0),
         }),
         "scale" => Ok(Op::Scale {
-            w: kv.get("w").and_then(|v| v.parse().ok()).unwrap_or(512),
-            h: kv.get("h").and_then(|v| v.parse().ok()).unwrap_or(512),
+            w: number!("w").unwrap_or(512),
+            h: number!("h").unwrap_or(512),
             mode: kv.get("mode").cloned().unwrap_or_else(|| "bicubic".into()),
         }),
         "h264" => Ok(Op::H264 {
-            crf: kv.get("crf").and_then(|v| v.parse().ok()).unwrap_or(38),
+            crf: number!("crf").unwrap_or(38),
             preset: kv
                 .get("preset")
                 .cloned()
                 .unwrap_or_else(|| "veryfast".into()),
-            gop: kv.get("gop").and_then(|v| v.parse().ok()),
+            gop: number!("gop"),
         }),
 
         // Visual quality effects
         "tmix" => Ok(Op::Tmix {
-            frames: kv.get("frames").and_then(|v| v.parse().ok()).unwrap_or(5),
+            frames: number!("frames").unwrap_or(5),
         }),
         "denoise" => Ok(Op::Denoise {
-            strength: kv
-                .get("strength")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(4.0),
+            strength: number!("strength").unwrap_or(4.0),
         }),
         "unsharp" => Ok(Op::Unsharp {
-            amount: kv.get("amount").and_then(|v| v.parse().ok()).unwrap_or(2.0),
-            radius: kv.get("radius").and_then(|v| v.parse().ok()).unwrap_or(5),
+            amount: number!("amount").unwrap_or(2.0),
+            radius: number!("radius").unwrap_or(5),
         }),
         "exposure_flicker" => Ok(Op::ExposureFlicker {
-            amp: kv.get("amp").and_then(|v| v.parse().ok()).unwrap_or(0.12),
-            freq: kv.get("freq").and_then(|v| v.parse().ok()).unwrap_or(0.8),
+            amp: number!("amp").unwrap_or(0.12),
+            freq: number!("freq").unwrap_or(0.8),
         }),
         "hue_shift" => Ok(Op::HueShift {
-            degrees: kv.get("deg").and_then(|v| v.parse().ok()).unwrap_or(12.0),
+            degrees: number!("deg").unwrap_or(12.0),
         }),
         "overlay_text" => {
             // Load text pool from file if texts_file is specified
@@ -460,16 +501,13 @@ fn parse_single_op(token: &str, plugin_names: &[&str]) -> Result<Op> {
             Ok(Op::OverlayText {
                 text: kv.get("text").cloned().unwrap_or_else(|| "SAMPLE".into()),
                 pos: kv.get("pos").cloned().unwrap_or_else(|| "bottom".into()),
-                opacity: kv
-                    .get("opacity")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0.8),
+                opacity: number!("opacity").unwrap_or(0.8),
                 fontsize: kv.get("fontsize").cloned(),
-                fontsize_min: kv.get("fontsize_min").and_then(|v| v.parse().ok()),
-                fontsize_max: kv.get("fontsize_max").and_then(|v| v.parse().ok()),
+                fontsize_min: number!("fontsize_min"),
+                fontsize_max: number!("fontsize_max"),
                 texts,
-                interval: kv.get("interval").and_then(|v| v.parse().ok()),
-                visible: kv.get("visible").and_then(|v| v.parse().ok()),
+                interval: number!("interval"),
+                visible: number!("visible"),
             })
         }
         "overlay_image" => Ok(Op::OverlayImage {
@@ -478,18 +516,15 @@ fn parse_single_op(token: &str, plugin_names: &[&str]) -> Result<Op> {
                 .cloned()
                 .unwrap_or_else(|| "overlay.png".into()),
             pos: kv.get("pos").cloned().unwrap_or_else(|| "center".into()),
-            opacity: kv
-                .get("opacity")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0.9),
-            scale: kv.get("scale").and_then(|v| v.parse().ok()).unwrap_or(1.0),
-            interval: kv.get("interval").and_then(|v| v.parse().ok()),
-            visible: kv.get("visible").and_then(|v| v.parse().ok()),
+            opacity: number!("opacity").unwrap_or(0.9),
+            scale: number!("scale").unwrap_or(1.0),
+            interval: number!("interval"),
+            visible: number!("visible"),
         }),
 
         // Resolution/AR effects
         "center_crop" => Ok(Op::CenterCrop {
-            ratio: kv.get("ratio").and_then(|v| v.parse().ok()).unwrap_or(0.75),
+            ratio: number!("ratio").unwrap_or(0.75),
         }),
         "crop_ar" => Ok(Op::CropAr {
             ar: kv.get("ar").cloned().unwrap_or_else(|| "16:9".into()),
@@ -498,8 +533,8 @@ fn parse_single_op(token: &str, plugin_names: &[&str]) -> Result<Op> {
             ar: kv.get("ar").cloned().unwrap_or_else(|| "1:1".into()),
         }),
         "ar_jitter" => Ok(Op::ArJitter {
-            delta: kv.get("delta").and_then(|v| v.parse().ok()).unwrap_or(0.1),
-            freq: kv.get("freq").and_then(|v| v.parse().ok()).unwrap_or(0.6),
+            delta: number!("delta").unwrap_or(0.1),
+            freq: number!("freq").unwrap_or(0.6),
         }),
 
         // Codec effects
@@ -512,82 +547,74 @@ fn parse_single_op(token: &str, plugin_names: &[&str]) -> Result<Op> {
             fmt: kv.get("fmt").cloned().unwrap_or_else(|| "yuv420p".into()),
         }),
         "posterize" => Ok(Op::Posterize {
-            levels: kv.get("levels").and_then(|v| v.parse().ok()).unwrap_or(24),
+            levels: number!("levels").unwrap_or(24),
         }),
 
         // Color grading
         "grade" => Ok(Op::Grade {
-            contrast: kv
-                .get("contrast")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1.0),
-            saturation: kv.get("sat").and_then(|v| v.parse().ok()).unwrap_or(1.0),
-            gamma: kv.get("gamma").and_then(|v| v.parse().ok()).unwrap_or(1.0),
+            contrast: number!("contrast").unwrap_or(1.0),
+            saturation: number!("sat").unwrap_or(1.0),
+            gamma: number!("gamma").unwrap_or(1.0),
         }),
 
         // Temporal effects
         "strobe" => Ok(Op::Strobe {
-            keep_every: kv
-                .get("keep_every")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(3),
+            keep_every: number!("keep_every").unwrap_or(3),
         }),
         "drop_frames" => Ok(Op::DropFrames {
-            probability: kv.get("p").and_then(|v| v.parse().ok()).unwrap_or(0.1),
+            probability: number!("p").unwrap_or(0.1),
         }),
         "dupe_frames" => Ok(Op::DupeFrames {
-            probability: kv.get("p").and_then(|v| v.parse().ok()).unwrap_or(0.1),
+            probability: number!("p").unwrap_or(0.1),
         }),
         "freeze" => Ok(Op::Freeze {
-            every: kv.get("every").and_then(|v| v.parse().ok()).unwrap_or(18),
-            hold: kv.get("hold").and_then(|v| v.parse().ok()).unwrap_or(12),
+            every: number!("every").unwrap_or(18),
+            hold: number!("hold").unwrap_or(12),
         }),
         "first_frame_blur" => Ok(Op::FirstFrameBlur {
-            sigma: kv.get("sigma").and_then(|v| v.parse().ok()).unwrap_or(3.0),
+            sigma: number!("sigma").unwrap_or(3.0),
         }),
 
         // Additional bad-dataset effects
         "brightness" => Ok(Op::Brightness {
-            value: kv.get("value").and_then(|v| v.parse().ok()).unwrap_or(-0.3),
+            value: number!("value").unwrap_or(-0.3),
         }),
         "slowmo" => Ok(Op::Slowmo {
-            factor: kv.get("factor").and_then(|v| v.parse().ok()).unwrap_or(2.0),
+            factor: number!("factor").unwrap_or(2.0),
         }),
         "tpad" => Ok(Op::Tpad {
             mode: kv.get("mode").cloned().unwrap_or_else(|| "clone".into()),
-            duration: kv
-                .get("duration")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(2.0),
+            duration: number!("duration").unwrap_or(2.0),
             position: kv.get("pos").cloned().unwrap_or_else(|| "end".into()),
         }),
         "colormix" => Ok(Op::ColorMix {
-            rr: kv.get("rr").and_then(|v| v.parse().ok()).unwrap_or(1.0),
-            rg: kv.get("rg").and_then(|v| v.parse().ok()).unwrap_or(0.0),
-            rb: kv.get("rb").and_then(|v| v.parse().ok()).unwrap_or(0.0),
-            gr: kv.get("gr").and_then(|v| v.parse().ok()).unwrap_or(0.0),
-            gg: kv.get("gg").and_then(|v| v.parse().ok()).unwrap_or(1.0),
-            gb: kv.get("gb").and_then(|v| v.parse().ok()).unwrap_or(0.0),
-            br: kv.get("br").and_then(|v| v.parse().ok()).unwrap_or(0.0),
-            bg: kv.get("bg").and_then(|v| v.parse().ok()).unwrap_or(0.0),
-            bb: kv.get("bb").and_then(|v| v.parse().ok()).unwrap_or(1.0),
+            rr: number!("rr").unwrap_or(1.0),
+            rg: number!("rg").unwrap_or(0.0),
+            rb: number!("rb").unwrap_or(0.0),
+            gr: number!("gr").unwrap_or(0.0),
+            gg: number!("gg").unwrap_or(1.0),
+            gb: number!("gb").unwrap_or(0.0),
+            br: number!("br").unwrap_or(0.0),
+            bg: number!("bg").unwrap_or(0.0),
+            bb: number!("bb").unwrap_or(1.0),
         }),
         "scramble" => Ok(Op::Scramble {
-            segments: kv.get("segments").and_then(|v| v.parse().ok()).unwrap_or(3),
+            segments: number!("segments").unwrap_or(3),
         }),
 
         other => {
             // Check if this is a plugin
-            if plugin_names.contains(&other) {
-                // Reconstruct params as key=value pairs
-                let params = parts
-                    .iter()
-                    .skip(1)
-                    .map(|s| s.to_string())
-                    .collect::<Vec<_>>()
-                    .join(":");
+            let params = kv
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(":");
+            if crate::restore::NAMES.contains(&other) {
+                Ok(Op::Restore { name, params })
+            } else if let Some(found) = plugin_names.iter().find(|n| n.eq_ignore_ascii_case(other))
+            {
                 Ok(Op::Plugin {
-                    name: other.to_string(),
+                    name: found.to_string(),
                     params,
                 })
             } else {
@@ -602,8 +629,8 @@ fn parse_single_op(token: &str, plugin_names: &[&str]) -> Result<Op> {
 
 /// Load watermark texts from a file (one per line, blank lines and # comments skipped)
 fn load_texts_file(path: &str) -> Result<Vec<String>> {
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("reading texts_file '{}'", path))?;
+    let content =
+        std::fs::read_to_string(path).with_context(|| format!("reading texts_file '{}'", path))?;
     let texts: Vec<String> = content
         .lines()
         .map(|l| l.trim().to_string())
@@ -613,4 +640,57 @@ fn load_texts_file(path: &str) -> Result<Vec<String>> {
         bail!("texts_file '{}' contains no entries", path);
     }
     Ok(texts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn colons_and_paths() {
+        let ops = parse_pipe(
+            r"crop_ar:ar=16:9 | pad:ar=1:1 | overlay_text:text=12:30:opacity=0.4",
+            &[],
+        )
+        .unwrap();
+        assert!(
+            matches!(&ops[..],[Op::CropAr{ar:a},Op::Pad{ar:b},Op::OverlayText{text,opacity,..}] if a=="16:9" && b=="1:1" && text=="12:30" && *opacity==0.4)
+        );
+        for separator in ["/", "\\"] {
+            let path = ["C:", "dir", "logo.png"].join(separator);
+            assert!(
+                matches!(parse_single_op(&format!("overlay_image:path={path}:scale=2"),&[]).unwrap(),Op::OverlayImage{path:p,scale,..} if p==path && scale==2.0)
+            );
+        }
+    }
+    #[test]
+    fn invalid_values_fail() {
+        for token in [
+            "noise:strength=oops",
+            "fps:fps=NaN",
+            "scale:w=-2",
+            "h264:gop=3.1",
+            "overlay_text:fontsize=huge",
+            "pad:ar=1:0",
+            "blur:sigma=",
+            "unknown",
+        ] {
+            assert!(parse_pipe(token, &[]).is_err(), "{token}");
+        }
+    }
+    #[test]
+    fn names_and_compatibility() {
+        assert!(
+            matches!(parse_single_op("my-FX:scale=2",&["My-fx"]).unwrap(),Op::Plugin{name,params} if name=="My-fx" && params=="scale=2")
+        );
+        for name in ["freeze", "rev_stabilize", "rev_interpolate"] {
+            assert_eq!(
+                op_media_type(&parse_single_op(name, &[]).unwrap()),
+                OpMediaType::VideoOnly
+            );
+        }
+        assert_eq!(
+            op_media_type(&parse_single_op("rev_denoise", &[]).unwrap()),
+            OpMediaType::Universal
+        );
+    }
 }

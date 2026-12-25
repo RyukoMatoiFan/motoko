@@ -7,6 +7,7 @@ mod manifest;
 mod ops;
 mod pipeline;
 mod plugin;
+mod restore;
 mod util;
 
 use anyhow::Result;
@@ -16,19 +17,20 @@ use cli::{Cli, Commands};
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Validate external deps early for nicer errors
-    ffmpeg::ensure_tools_available()?;
-
     // If no command provided, run interactive mode
     let command = match cli.command {
         Some(cmd) => cmd,
         None => return interactive::run_interactive(),
     };
 
+    if matches!(&command, Commands::Run { .. })
+        || matches!(&command,Commands::Corrupt(args) if !args.dry_run)
+    {
+        ffmpeg::ensure_tools_available()?;
+    }
     match command {
         Commands::Ops => {
-            let mut plugin_mgr = plugin::PluginManager::new()?;
-            plugin_mgr.load_all()?;
+            let plugin_mgr = plugin::PluginManager::new()?;
             let plugin_names: Vec<String> = plugin_mgr
                 .list_plugins()
                 .iter()
@@ -47,10 +49,14 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::Corrupt(args) => exec::run_corrupt(args),
-        Commands::Run { pipeline, seed } => exec::run_pipeline(&pipeline, seed),
+        Commands::Run {
+            pipeline,
+            seed,
+            prefer_plugins,
+        } => exec::run_pipeline_with_overrides(&pipeline, None, None, seed, prefer_plugins),
         Commands::Validate { pipeline } => {
             let cfg = pipeline::load_pipeline(&pipeline)?;
-            pipeline::validate_pipeline(&cfg)?;
+            pipeline::validate_pipeline(&cfg, &plugin::PluginManager::new()?.list_plugins())?;
             println!("OK: pipeline is valid");
             Ok(())
         }

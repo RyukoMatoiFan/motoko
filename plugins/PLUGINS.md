@@ -6,7 +6,7 @@ Motoko supports **runtime plugin system** - you can write custom effects in Rust
 
 1. **Create a plugin file:**
    ```bash
-   cp plugins/template.rs plugins/myeffect.rs
+   cp examples/plugins/template.rs plugins/myeffect.rs
    ```
 
 2. **Edit your plugin:**
@@ -23,7 +23,7 @@ Motoko will automatically compile and load your plugin!
 ## How It Works
 
 1. Motoko scans `./plugins/*.rs` for plugin source files
-2. Compiles them to dynamic libraries (`.dll`/`.so`/`.dylib`)
+2. Compiles selected external plugins to dynamic libraries (`.dll`/`.so`/`.dylib`)
 3. Caches compiled versions in `./plugins/.cache/`
 4. Loads and executes them when used in pipelines
 
@@ -130,43 +130,25 @@ motoko corrupt img.jpg --out out/ --pipe "bright:brightness=0.2"
 motoko corrupt input.mp4 --out out/ --pipe "noise:strength=10 | myeffect | blur:sigma=1.5"
 ```
 
-## Advanced: Using Rust Image Libraries
+## Plugin discovery and overrides
 
-You can use Rust image processing crates for pixel-level manipulation:
+Motoko uses `./plugins` when present. Otherwise it checks the executable directory and each parent for a `plugins` directory. Names match case-insensitively. Only run trusted sources. External plugins are native code compiled with Cargo and `anyhow`.
 
-```toml
-# Add to your plugin's dependencies (Motoko handles this automatically)
+The eight `rev_*` operations are built in. Their reference sources share filter builders with the core. Keep `plugins/common` alongside the wrappers. To use matching sources instead, pass `--prefer-plugins` to `corrupt` or `run`. Each external stage receives the previous stage's output. Consecutive built-ins run together.
+
+```sh
+motoko corrupt clip.mp4 --out restored --prefer-plugins --pipe "rev_deblock | rev_denoise"
+motoko validate examples/ml_restore_pipeline.yaml
+motoko run examples/reverse_pipeline.yaml
 ```
 
-```rust
-use std::ffi::CStr;
-use std::os::raw::c_char;
+YAML steps accept flat options or a nested mapping such as `{op: ml_upscale, params: {scale: 2}}`. Validation and `corrupt --dry-run` discover sources without compiling them. Use `--no-manifest` and `--no-preserve-structure` on `corrupt` to disable logging and flatten output paths.
 
-#[no_mangle]
-pub extern "C" fn motoko_plugin_process(
-    input_path: *const c_char,
-    output_path: *const c_char,
-    _params: *const c_char,
-) -> i32 {
-    let input = unsafe { CStr::from_ptr(input_path).to_str().unwrap() };
-    let output = unsafe { CStr::from_ptr(output_path).to_str().unwrap() };
+Set `MOTOKO_PYTHON` to select an interpreter. Otherwise the ML wrappers try the active virtual environment before PATH. Video inference streams RGB24 through FFmpeg.
 
-    // Note: For advanced image processing, you'll need to manually add dependencies
-    // For now, we recommend using FFmpeg which is always available
+## Offline tests
 
-    // Example with FFmpeg (recommended):
-    std::process::Command::new("ffmpeg")
-        .args(&["-i", input, "-vf", "hue=s=0", "-y", output])
-        .output()
-        .map(|o| if o.status.success() { 0 } else { 2 })
-        .unwrap_or(3)
-}
-```
-
-## Plugin Discovery
-
-Motoko looks for plugins in:
-- `./plugins/*.rs` (relative to current directory)
+Run `cargo test --offline` with dependencies cached and `python -m pytest -q plugins/ml/tests` with the Python requirements and pytest installed. The tests use mock sessions and require no weights. FFmpeg and ffprobe enable synthetic media checks.
 
 ## Compilation Cache
 
@@ -217,7 +199,7 @@ Your plugins can use any FFmpeg video filter:
 
 ## Reverse Mode Plugins
 
-Motoko ships with **14 reverse mode plugins** that counter corruption effects.
+Motoko ships with **eight built-in FFmpeg filters and six optional ML plugins** that counter corruption effects.
 These are split into two tiers:
 
 ### FFmpeg-Based (Zero Dependencies)
@@ -229,7 +211,7 @@ These use FFmpeg filters and work immediately with no additional setup:
 | `rev_denoise` | `noise` | Non-Local Means / hqdn3d | `strength=7`, `mode=nlmeans\|hqdn3d` |
 | `rev_deblur` | `blur` | Unsharp mask + CAS | `strength=1.5`, `mode=unsharp\|cas\|combined` |
 | `rev_upscale` | `scale`, `block` | Lanczos upscale + sharpen | `factor=2`, `w=1920`, `sharpen=0.3` |
-| `rev_deblock` | `h264`, `bitrate` | pp deblock/dering | `strength=weak\|medium\|strong`, `deband=true` |
+| `rev_deblock` | `h264`, `bitrate` | deblock | `strength=weak\|medium\|strong`, `deband=true` |
 | `rev_deband` | `posterize` | FFmpeg deband filter | `range=16`, `blur=true`, `dither=true` |
 | `rev_color` | `hue_shift`, `grade`, `brightness`, `colormix` | Inverse color correction | `hue=-12`, `brightness=0.3`, `auto=true` |
 | `rev_stabilize` | `exposure_flicker` | Deflicker + normalize | `size=5`, `mode=am`, `normalize=true` |

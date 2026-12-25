@@ -27,6 +27,8 @@ pub enum Commands {
     /// Run a YAML pipeline config
     Run {
         pipeline: PathBuf,
+        #[arg(long)]
+        prefer_plugins: bool,
         /// Override seed in YAML
         #[arg(long)]
         seed: Option<u64>,
@@ -38,6 +40,9 @@ pub enum Commands {
 
 #[derive(Args, Debug, Clone)]
 pub struct CorruptArgs {
+    /// Prefer matching Rust sources over built-in restoration filters
+    #[arg(long)]
+    pub prefer_plugins: bool,
     /// Input paths (files or folders)
     pub inputs: Vec<PathBuf>,
 
@@ -65,8 +70,8 @@ pub struct CorruptArgs {
     #[arg(long, default_value_t = 0)]
     pub workers: usize,
 
-    /// Preserve input folder structure under output
-    #[arg(long, default_value_t = true)]
+    /// Disable preserving input folder structure under output
+    #[arg(long="no-preserve-structure", action=clap::ArgAction::SetFalse)]
     pub preserve_structure: bool,
 
     /// Overwrite outputs if they exist
@@ -77,8 +82,8 @@ pub struct CorruptArgs {
     #[arg(long, default_value_t = false)]
     pub dry_run: bool,
 
-    /// Write manifest JSON into output directory
-    #[arg(long, default_value_t = true)]
+    /// Disable writing manifest JSON into output directory
+    #[arg(long="no-manifest", action=clap::ArgAction::SetFalse)]
     pub manifest: bool,
 
     /// Output format: mp4, gif, webm, png, jpg (default: same as input)

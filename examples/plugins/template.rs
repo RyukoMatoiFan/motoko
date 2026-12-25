@@ -1,6 +1,6 @@
 // Motoko Plugin Template
 //
-// Copy this file to ~/.motoko/plugins/myplugin.rs and customize it.
+// Copy this file to ./plugins/myplugin.rs and customize it.
 // Motoko will automatically compile and load your plugin.
 //
 // Usage: motoko corrupt input.jpg --out output/ --pipe "myplugin:param1=value1:param2=value2"
@@ -65,7 +65,7 @@ pub extern "C" fn motoko_plugin_process(
     // 4. Do custom pixel manipulation
 
     // Example: Use FFmpeg to apply a custom filter
-    let result = Command::new("ffmpeg")
+    let result = Command::new("ffmpeg").stdin(std::process::Stdio::null())
         .arg("-hide_banner")
         .arg("-loglevel")
         .arg("error")

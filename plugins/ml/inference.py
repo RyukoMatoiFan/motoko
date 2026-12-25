@@ -8,6 +8,9 @@ and tiling for large images. Used by all ml_* plugins.
 import os
 import sys
 import json
+import re
+import subprocess
+from fractions import Fraction
 import numpy as np
 from pathlib import Path
 
@@ -29,7 +32,6 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 MODELS_DIR = Path(__file__).parent / "models"
-MODELS_DIR.mkdir(exist_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +100,7 @@ MODEL_REGISTRY = {
         "filename": "swinir_real_sr_x4.onnx",
         "url": None,
         "task": "restore",
+        "scale": 4,
         "input_size": None,
         "channels": 3,
     },
@@ -186,262 +189,216 @@ def resolve_model_path(model_name: str) -> Path:
 # Image I/O
 # ---------------------------------------------------------------------------
 
-def read_image(path: str) -> np.ndarray:
-    """Read image as float32 RGB array [H, W, 3] in range [0, 1]."""
-    img = cv2.imread(path, cv2.IMREAD_COLOR)
+def _decode(path):
+    img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
     if img is None:
         raise ValueError(f"Cannot read image: {path}")
-    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    return img.astype(np.float32) / 255.0
+    if img.ndim == 2:
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
+    else:
+        img = cv2.cvtColor(img, cv2.COLOR_BGRA2RGBA if img.shape[2] == 4 else cv2.COLOR_BGR2RGB)
+    return img.astype(np.float32) / np.iinfo(img.dtype).max, img.dtype
 
 
-def write_image(path: str, img: np.ndarray):
-    """Write float32 RGB array [H, W, 3] in range [0, 1] to file."""
-    img = np.clip(img, 0, 1)
-    img = (img * 255).astype(np.uint8)
-    img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
-    cv2.imwrite(path, img)
+def read_image(path):
+    """Read normalized RGB or RGBA without passing paths through OpenCV."""
+    return _decode(path)[0]
 
 
-def img_to_tensor(img: np.ndarray) -> np.ndarray:
-    """Convert [H, W, C] float32 image to [1, C, H, W] tensor."""
-    return np.transpose(img, (2, 0, 1))[np.newaxis, ...]
+def write_image(path, img, dtype=np.uint8):
+    ext = Path(path).suffix.lower()
+    if ext != ".png":
+        dtype = np.uint8
+    pixels = np.rint(np.clip(img, 0, 1) * np.iinfo(dtype).max).astype(dtype)
+    pixels = cv2.cvtColor(pixels, cv2.COLOR_RGBA2BGRA if pixels.shape[2] == 4 else cv2.COLOR_RGB2BGR)
+    ok, encoded = cv2.imencode(ext, pixels)
+    if not ok:
+        raise ValueError(f"Cannot encode image: {path}")
+    encoded.tofile(path)
 
 
-def tensor_to_img(tensor: np.ndarray) -> np.ndarray:
-    """Convert [1, C, H, W] tensor to [H, W, C] float32 image."""
+def process_image(input_path, output_path, frame_processor, **kwargs):
+    img, dtype = _decode(input_path)
+    rgb = frame_processor(img[:, :, :3], **kwargs)
+    if img.shape[2] == 4:
+        alpha = cv2.resize(img[:, :, 3], rgb.shape[1::-1], interpolation=cv2.INTER_LINEAR)
+        rgb = np.dstack((rgb, alpha))
+    write_image(output_path, rgb, dtype)
+
+
+def img_to_tensor(img):
+    return img.transpose(2, 0, 1)[None]
+
+
+def tensor_to_img(tensor):
     if tensor.ndim == 4:
         tensor = tensor[0]
-    return np.transpose(tensor, (1, 2, 0))
+    return tensor.transpose(1, 2, 0).astype(np.float32, copy=False)
 
 
-# ---------------------------------------------------------------------------
-# Tiling for large images
-# ---------------------------------------------------------------------------
+def infer(session, *values):
+    inputs = session.get_inputs()
+    if len(inputs) != len(values):
+        raise ValueError(f"Expected {len(inputs)} inputs, got {len(values)}")
+    feed = {}
+    for spec, value in zip(inputs, values):
+        dtype = np.float16 if getattr(spec, "type", "") == "tensor(float16)" else np.float32
+        feed[spec.name] = np.asarray(value, dtype=dtype)
+    return tensor_to_img(session.run(None, feed)[0])
 
-def process_tiled(
-    img: np.ndarray,
-    session: ort.InferenceSession,
-    tile_size: int = 512,
-    overlap: int = 32,
-    scale: int = 1,
-) -> np.ndarray:
-    """Process image in tiles to handle large resolutions.
 
-    Args:
-        img: Input image [H, W, C] float32
-        session: ONNX inference session
-        tile_size: Size of each tile
-        overlap: Overlap between tiles for seamless blending
-        scale: Output scale factor (e.g., 4 for 4x super-res)
+def scalar_input(spec, value):
+    shape = getattr(spec, "shape", None)
+    if shape is None:
+        shape = [1, 1]
+    return np.full([d if isinstance(d, int) and d > 0 else 1 for d in shape], value, np.float32)
 
-    Returns:
-        Processed image [H*scale, W*scale, C] float32
-    """
-    h, w, c = img.shape
-    input_name = session.get_inputs()[0].name
 
-    # If image fits in a single tile, process directly
-    if h <= tile_size and w <= tile_size:
-        tensor = img_to_tensor(img)
-        result = session.run(None, {input_name: tensor})[0]
-        return tensor_to_img(result)
+def pad_to_multiple(img, multiple):
+    h, w = img.shape[:2]
+    bottom, right = -h % multiple, -w % multiple
+    if bottom or right:
+        img = np.pad(img, ((0, bottom), (0, right), (0, 0)), mode="reflect")
+    return img, h, w
 
-    # Tiled processing
-    out_h, out_w = h * scale, w * scale
-    output = np.zeros((out_h, out_w, c), dtype=np.float32)
-    weights = np.zeros((out_h, out_w, c), dtype=np.float32)
 
+def _window(length, overlap, before, after):
+    weights = np.ones(length, np.float32)
+    if overlap:
+        ramp = np.arange(1, overlap + 1, dtype=np.float32) / (overlap + 1)
+        if before:
+            weights[:overlap] = ramp
+        if after:
+            weights[-overlap:] = ramp[::-1]
+    return weights
+
+
+def process_tiled(img, session, tile_size=512, overlap=32, scale=1, multiple=16, extra_inputs=()):
+    """Blend overlapping tiles and discard reflected pixels after inference."""
+    if tile_size <= 0 or overlap < 0 or scale <= 0 or multiple <= 0:
+        raise ValueError("Invalid tile geometry")
+    overlap = min(overlap, tile_size // 2)
     step = tile_size - overlap
+    h, w, channels = img.shape
+    single = max(h, w) <= tile_size
+    if not single:
+        output = np.zeros((h * scale, w * scale, channels), np.float32)
+        weights = np.zeros((h * scale, w * scale, 1), np.float32)
 
     for y in range(0, h, step):
+        y_end = min(y + tile_size, h)
         for x in range(0, w, step):
-            # Extract tile with bounds checking
-            y_end = min(y + tile_size, h)
             x_end = min(x + tile_size, w)
-            y_start = max(0, y_end - tile_size)
-            x_start = max(0, x_end - tile_size)
-
-            tile = img[y_start:y_end, x_start:x_end]
-
-            # Pad if needed
-            th, tw = tile.shape[:2]
-            if th < tile_size or tw < tile_size:
-                padded = np.zeros((tile_size, tile_size, c), dtype=np.float32)
-                padded[:th, :tw] = tile
-                tile = padded
-
-            # Inference
-            tensor = img_to_tensor(tile)
-            result = session.run(None, {input_name: tensor})[0]
-            result = tensor_to_img(result)
-
-            # Extract valid region
-            result = result[: th * scale, : tw * scale]
-
-            # Create blending weight (raised cosine window)
-            wy = np.ones(th * scale, dtype=np.float32)
-            wx = np.ones(tw * scale, dtype=np.float32)
-
-            if y_start > 0:
-                blend_len = min(overlap * scale, th * scale)
-                wy[:blend_len] = np.linspace(0, 1, blend_len)
-            if y_end < h:
-                blend_len = min(overlap * scale, th * scale)
-                wy[-blend_len:] = np.linspace(1, 0, blend_len)
-            if x_start > 0:
-                blend_len = min(overlap * scale, tw * scale)
-                wx[:blend_len] = np.linspace(0, 1, blend_len)
-            if x_end < w:
-                blend_len = min(overlap * scale, tw * scale)
-                wx[-blend_len:] = np.linspace(1, 0, blend_len)
-
+            tile = img[y:y_end, x:x_end]
+            if not single:
+                tile, _, _ = pad_to_multiple(tile, tile_size)
+            tile, _, _ = pad_to_multiple(tile, multiple)
+            result = infer(session, img_to_tensor(tile), *extra_inputs)
+            expected = (tile.shape[0] * scale, tile.shape[1] * scale, channels)
+            if result.shape != expected:
+                raise ValueError(f"Model returned {result.shape}, expected {expected} for scale={scale}")
+            oh, ow = (y_end - y) * scale, (x_end - x) * scale
+            result = result[:oh, :ow]
+            if single:
+                return result
+            wy = _window(oh, overlap * scale, y > 0, y_end < h)
+            wx = _window(ow, overlap * scale, x > 0, x_end < w)
             weight = (wy[:, None] * wx[None, :])[:, :, None]
-
-            # Accumulate
-            oy, ox = y_start * scale, x_start * scale
-            oh, ow = result.shape[:2]
-            output[oy : oy + oh, ox : ox + ow] += result * weight
-            weights[oy : oy + oh, ox : ox + ow] += weight
-
-    # Normalize
-    mask = weights > 0
-    output[mask] /= weights[mask]
-
-    return output
-
-
-# ---------------------------------------------------------------------------
-# Video Processing
-# ---------------------------------------------------------------------------
-
-def process_video(
-    input_path: str,
-    output_path: str,
-    frame_processor,
-    **kwargs,
-):
-    """Process video frame-by-frame using a callback.
-
-    Args:
-        input_path: Input video path
-        output_path: Output video path
-        frame_processor: Callable(frame_rgb_float32) -> processed_rgb_float32
-        **kwargs: Additional arguments passed to frame_processor
-    """
-    cap = cv2.VideoCapture(input_path)
-    if not cap.isOpened():
-        raise ValueError(f"Cannot open video: {input_path}")
-
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
-    # Determine output size from first frame
-    ret, first_frame = cap.read()
-    if not ret:
-        raise ValueError("Cannot read first frame")
-
-    first_rgb = cv2.cvtColor(first_frame, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-    processed = frame_processor(first_rgb, **kwargs)
-    out_h, out_w = processed.shape[:2]
-
-    # Initialize writer
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(output_path, fourcc, fps, (out_w, out_h))
-
-    # Write first processed frame
-    out_bgr = cv2.cvtColor(
-        np.clip(processed * 255, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR
-    )
-    writer.write(out_bgr)
-
-    # Process remaining frames
-    frame_idx = 1
-    while True:
-        ret, frame = cap.read()
-        if not ret:
+            region = np.s_[y*scale:y_end*scale, x*scale:x_end*scale]
+            output[region] += result * weight
+            weights[region] += weight
+            if x_end == w:
+                break
+        if y_end == h:
             break
-
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-        processed = frame_processor(rgb, **kwargs)
-        out_bgr = cv2.cvtColor(
-            np.clip(processed * 255, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR
-        )
-        writer.write(out_bgr)
-
-        frame_idx += 1
-        if frame_idx % 30 == 0:
-            print(f"  [ML] Frame {frame_idx}/{total}", file=sys.stderr)
-
-    cap.release()
-    writer.release()
-
-    # Re-mux with ffmpeg to get proper container + copy audio
-    temp_path = output_path + ".tmp.mp4"
-    os.rename(output_path, temp_path)
-
-    import subprocess
-    result = subprocess.run(
-        [
-            "ffmpeg", "-hide_banner", "-loglevel", "error",
-            "-i", temp_path,
-            "-i", input_path,
-            "-map", "0:v", "-map", "1:a?",
-            "-c:v", "libx264", "-crf", "18", "-preset", "fast",
-            "-c:a", "copy",
-            "-y", output_path,
-        ],
-        capture_output=True,
-    )
-
-    os.remove(temp_path)
-
-    if result.returncode != 0:
-        print(f"  [ML] FFmpeg remux warning: {result.stderr.decode()}", file=sys.stderr)
+    return output / weights
 
 
-# ---------------------------------------------------------------------------
-# Utility
-# ---------------------------------------------------------------------------
-
-def is_video(path: str) -> bool:
-    """Check if path is a video file."""
-    ext = Path(path).suffix.lower()
-    return ext in {".mp4", ".mov", ".mkv", ".webm", ".avi"}
-
-
-def pad_to_multiple(img: np.ndarray, multiple: int) -> tuple:
-    """Pad image dimensions to be divisible by multiple.
-    Returns (padded_img, original_h, original_w).
-    """
-    h, w = img.shape[:2]
-    new_h = ((h + multiple - 1) // multiple) * multiple
-    new_w = ((w + multiple - 1) // multiple) * multiple
-
-    if new_h == h and new_w == w:
-        return img, h, w
-
-    padded = np.zeros((new_h, new_w, img.shape[2]), dtype=img.dtype)
-    padded[:h, :w] = img
-    # Reflect-pad edges for better border quality
-    if new_h > h:
-        padded[h:, :w] = img[h - 1 : h, :w]
-    if new_w > w:
-        padded[:h, w:] = img[:h, w - 1 : w]
-    if new_h > h and new_w > w:
-        padded[h:, w:] = img[h - 1, w - 1]
-
-    return padded, h, w
+def video_options(output_path, input_path):
+    webm = Path(output_path).suffix.lower() == ".webm"
+    codec = ["libvpx-vp9", "-b:v", "0"] if webm else ["libx264", "-preset", "fast"]
+    audio = "copy"
+    if webm and Path(input_path).suffix.lower() != ".webm":
+        audio = "libopus"
+    elif Path(output_path).suffix.lower() in {".mp4", ".mov", ".m4v"} and Path(input_path).suffix.lower() == ".webm":
+        audio = "aac"
+    return ["-c:v", *codec, "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", audio]
 
 
-def parse_params(params_str: str) -> dict:
-    """Parse colon-separated key=value params into dict."""
+def _frames(stream, w, h):
+    size = w * h * 3
+    while True:
+        data = stream.read(size)
+        if not data:
+            return
+        if len(data) != size:
+            raise RuntimeError("Truncated RGB24 frame")
+        yield np.frombuffer(data, np.uint8).reshape(h, w, 3).astype(np.float32) / 255
+
+
+def stream_video(input_path, output_path, transform, factor=1):
+    """Decode and encode once. Inherit stderr so neither process blocks on diagnostics."""
+    metadata = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+        "stream=width,height,avg_frame_rate,r_frame_rate", "-of", "json", input_path,
+    ], stdin=subprocess.DEVNULL)
+    info = json.loads(metadata)["streams"][0]
+    w, h = info["width"], info["height"]
+    fps = info["avg_frame_rate"]
+    if fps in ("0/0", "0/1"):
+        fps = info["r_frame_rate"]
+    rate = Fraction(fps)
+    if rate <= 0:
+        raise ValueError("Invalid video frame rate")
+    decode = ["ffmpeg", "-v", "error", "-xerror", "-noautorotate", "-i", input_path,
+              "-map", "0:v:0", "-an", "-vf", f"fps={rate}", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
+    with subprocess.Popen(decode, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as decoder:
+        try:
+            frames = iter(transform(_frames(decoder.stdout, w, h)))
+            first = next(frames, None)
+            if first is None:
+                raise RuntimeError("No decoded video frames")
+            out_h, out_w = first.shape[:2]
+            encode = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                      "-s:v", f"{out_w}x{out_h}", "-framerate", str(rate * factor), "-i", "pipe:0",
+                      "-i", input_path, "-map", "0:v:0", "-map", "1:a?",
+                      "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                      *video_options(output_path, input_path), output_path]
+            with subprocess.Popen(encode, stdin=subprocess.PIPE) as encoder:
+                try:
+                    frame = first
+                    while frame is not None:
+                        if frame.shape != (out_h, out_w, 3):
+                            raise ValueError("Inconsistent output frame dimensions")
+                        encoder.stdin.write(np.rint(np.clip(frame, 0, 1) * 255).astype(np.uint8).tobytes())
+                        frame = next(frames, None)
+                    encoder.stdin.close()
+                    if encoder.wait():
+                        raise subprocess.CalledProcessError(encoder.returncode, encode)
+                except BaseException:
+                    encoder.kill()
+                    raise
+            if decoder.wait():
+                raise subprocess.CalledProcessError(decoder.returncode, decode)
+        except BaseException:
+            decoder.kill()
+            raise
+
+
+def process_video(input_path, output_path, frame_processor, **kwargs):
+    def transform(frames):
+        for frame in frames:
+            yield frame_processor(frame, **kwargs)
+    stream_video(input_path, output_path, transform)
+
+
+def is_video(path):
+    return Path(path).suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".ts", ".flv", ".wmv"}
+
+
+def parse_params(params_str):
     result = {}
-    if not params_str:
-        return result
-    for param in params_str.split(":"):
+    for param in re.split(r":(?=\s*[\w-]+\s*=)", params_str or ""):
         if "=" in param:
             k, v = param.split("=", 1)
             result[k.strip()] = v.strip()

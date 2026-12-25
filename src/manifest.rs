@@ -1,4 +1,4 @@
-use serde::{Serialize, Deserialize};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -26,9 +26,7 @@ impl RunManifest {
             app: "motoko".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             seed,
-            started_utc: time::OffsetDateTime::now_utc()
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap_or_else(|_| "unknown".into()),
+            started_utc: chrono::Utc::now().to_rfc3339(),
             pipeline,
             entries: vec![],
         }
